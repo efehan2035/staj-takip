@@ -1,0 +1,8 @@
+.env
+stajlar.db
+stajlar.db-shm
+stajlar.db-wal
+ayarlar.json
+hata.log
+__pycache__/
+tarayici_profili/
