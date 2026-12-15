@@ -7,7 +7,7 @@ from datetime import datetime
 import requests
 from urllib.parse import quote, urljoin, urlparse
 from bs4 import BeautifulSoup
-from database import tr_kucult, sehir_bul, sehirleri_birlestir, staj_tipi_tespit
+from database import tr_kucult, sehir_bul, sehirleri_birlestir, staj_tipi_tespit, html_temizle
 
 try:
     from playwright.sync_api import sync_playwright
@@ -226,29 +226,7 @@ def _satirlari_temizle(metin):
 
 
 def _aciklama_temizle(ham_metin, max_uzunluk=3500):
-    if not ham_metin:
-        return ""
-    satirlar = []
-    onceki = ""
-    for s in ham_metin.splitlines():
-        temiz = " ".join(s.split()).strip()
-        if not temiz:
-            if satirlar and satirlar[-1] != "":
-                satirlar.append("")
-            continue
-        norm = tr_kucult(temiz)
-        if norm in GURULTU_SATIRLAR or norm in {"daha fazla goster", "daha az goster", "show more", "show less"}:
-            continue
-        if temiz == onceki:
-            continue
-        satirlar.append(temiz)
-        onceki = temiz
-
-    sonuc = "\n".join(satirlar).strip()
-    sonuc = re.sub(r"\n{3,}", "\n\n", sonuc)
-    if len(sonuc) > max_uzunluk:
-        sonuc = sonuc[:max_uzunluk].rsplit(" ", 1)[0] + "..."
-    return sonuc
+    return html_temizle(ham_metin, max_uzunluk=max_uzunluk)
 
 
 def _html_icinden_aciklama_cikar(html):

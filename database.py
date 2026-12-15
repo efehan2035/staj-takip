@@ -1,3 +1,4 @@
+import html as html_lib
 import os
 import re
 import sqlite3
@@ -116,6 +117,25 @@ GENEL_SIRKETLER = {
     "toptalent ilani", "toptalent programi",
 }
 
+HTML_KIRLI_REGEX = re.compile(
+    r"<(?:p|br|strong|b|em|i|ul|ol|li|div|span|h[1-6]|a)\b|&(?:amp|lt|gt|nbsp|quot);",
+    flags=re.IGNORECASE,
+)
+
+AYLAR_REGEX = (
+    r"(?:ocak|şubat|subat|mart|nisan|mayıs|mayis|haziran|temmuz|"
+    r"ağustos|agustos|eylül|eylul|ekim|kasım|kasim|aralık|aralik|"
+    r"january|february|march|april|may|june|july|august|september|"
+    r"october|november|december|jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec)"
+)
+
+AYLAR_ARALIK_REGEX = (
+    r"(?:ocak|şubat|subat|mart|nisan|mayıs|mayis|haziran|temmuz|"
+    r"ağustos|agustos|eylül|eylul|ekim|kasım|kasim|aralık|aralik|"
+    r"january|february|march|april|june|july|august|september|"
+    r"october|november|december)"
+)
+
 
 def tr_kucult(metin):
     """Türkçe karakterleri (İ/I/ı/ş/ğ/ü/ö/ç) eşleştirme için normalize eder."""
@@ -128,6 +148,151 @@ def tr_kucult(metin):
     ]:
         metin = metin.replace(eski, yeni)
     return metin
+
+
+def html_kirli_mi(metin):
+    return bool(metin and HTML_KIRLI_REGEX.search(metin))
+
+
+def html_temizle(ham_metin, max_uzunluk=3500):
+    """Çift kodlu (&lt;p&gt;, &amp;) dahil tüm HTML etiketlerini temizleyip okunaklı metne çevirir."""
+    if not ham_metin:
+        return ""
+
+    metin = str(ham_metin)
+    for _ in range(3):
+        cozulmus = html_lib.unescape(metin)
+        if cozulmus == metin:
+            break
+        metin = cozulmus
+
+    if "<" in metin and ">" in metin:
+        try:
+            from bs4 import BeautifulSoup
+            soup = BeautifulSoup(metin, "html.parser")
+            for tag in soup.find_all(["script", "style", "noscript"]):
+                tag.decompose()
+            for br in soup.find_all("br"):
+                br.replace_with("\n")
+            for li in soup.find_all("li"):
+                if not li.parent:
+                    continue
+                ic = " ".join(li.get_text(" ", strip=True).split())
+                li.replace_with(f"\n• {ic}\n" if ic else "\n")
+            for blok in soup.find_all(
+                ["p", "div", "h1", "h2", "h3", "h4", "h5", "h6", "ul", "ol", "tr"]
+            ):
+                if blok.parent:
+                    blok.insert_before("\n")
+                    blok.insert_after("\n")
+            metin = soup.get_text(" ")
+        except Exception:
+            metin = re.sub(r"<br\s*/?>", "\n", metin, flags=re.IGNORECASE)
+            metin = re.sub(r"</?li[^>]*>", "\n• ", metin, flags=re.IGNORECASE)
+            metin = re.sub(r"</?(p|div|ul|ol|h[1-6])[^>]*>", "\n", metin, flags=re.IGNORECASE)
+            metin = re.sub(r"<[^>]+>", " ", metin)
+
+    gurultu = {
+        "daha fazla goster", "daha az goster", "show more", "show less",
+        "basvur", "hemen basvur", "hizli basvuru", "kaydet", "paylas",
+    }
+    satirlar = []
+    onceki = ""
+    for s in metin.splitlines():
+        temiz = " ".join(s.split()).strip()
+        temiz = re.sub(r"\s+([.,;:!?])", r"\1", temiz)
+        if temiz in {"•", "-", "*"}:
+            continue
+        if not temiz:
+            if satirlar and satirlar[-1] != "":
+                satirlar.append("")
+            continue
+        if tr_kucult(temiz) in gurultu:
+            continue
+        if temiz == onceki:
+            continue
+        satirlar.append(temiz)
+        onceki = temiz
+
+    sonuc = "\n".join(satirlar).strip()
+    sonuc = re.sub(r"\n{3,}", "\n\n", sonuc)
+    if len(sonuc) > max_uzunluk:
+        sonuc = sonuc[:max_uzunluk].rsplit(" ", 1)[0] + "..."
+    return sonuc
+
+
+def tarih_ve_sure_cikar(aciklama, baslik=""):
+    """İlan açıklamasından staj tarih aralığını ve süresini otomatik çıkarır."""
+    metin = html_temizle(aciklama or "", max_uzunluk=6000)
+    tarih_bulunan = ""
+
+    # 1. Açıkça etiketlenmiş tarih satırları (Internship Dates:, Staj Tarihleri:, vb.)
+    etiket_m = re.search(
+        r"(?:internship\s+dates?|program\s+dates?|staj\s+tarih(?:i|leri)?|"
+        r"program\s+tarih(?:i|leri)?|dönem\s+tarih(?:i|leri)?|start\s+date|"
+        r"başlangıç\s+tarihi)\s*[:：\-]\s*([^\n]{4,80})",
+        metin,
+        flags=re.IGNORECASE,
+    )
+    if etiket_m:
+        aday = etiket_m.group(1).strip()
+        aday = re.split(r"\s{2,}|\s*[|•]\s*", aday)[0].strip(" .,-;")
+        if len(aday) >= 4:
+            tarih_bulunan = aday
+
+    # 2. Gün + Ay - Gün + Ay aralığı (July 19th - August 27th, 2027 veya 19 Temmuz - 27 Ağustos 2027)
+    if not tarih_bulunan:
+        desenler = [
+            rf"\b\d{{1,2}}(?:st|nd|rd|th)?\s+{AYLAR_REGEX}(?:\s*,?\s*20\d{{2}})?\s*(?:-|–|—|to|ile)\s*\d{{1,2}}(?:st|nd|rd|th)?\s+{AYLAR_REGEX}(?:\s*,?\s*20\d{{2}})?\b",
+            rf"\b{AYLAR_REGEX}\s+\d{{1,2}}(?:st|nd|rd|th)?(?:\s*,?\s*20\d{{2}})?\s*(?:-|–|—|to|ile)\s*{AYLAR_REGEX}\s+\d{{1,2}}(?:st|nd|rd|th)?(?:\s*,?\s*20\d{{2}})?\b",
+            r"\b\d{1,2}[./]\d{1,2}[./]20\d{2}\s*(?:-|–|—)\s*\d{1,2}[./]\d{1,2}[./]20\d{2}\b",
+            rf"\b{AYLAR_ARALIK_REGEX}\s*(?:-|–|—|/|to|ile)\s*{AYLAR_ARALIK_REGEX}(?:\s*20\d{{2}})?\b",
+        ]
+        for desen in desenler:
+            m = re.search(desen, metin, flags=re.IGNORECASE)
+            if m:
+                tarih_bulunan = " ".join(m.group(0).split())
+                break
+
+    # 3. Süre bilgisi (6-week, 8 hafta, 20 iş günü, 2 ay, 6 months)
+    sure_m = re.search(
+        r"\b(\d{1,2}(?:\s*(?:-|–)\s*\d{1,2})?\s*(?:-|–)?\s*"
+        r"(?:hafta(?:lık|lik)?|weeks?|iş\s*günü|is\s*gunu|ay(?:lık|lik)?|months?))\b",
+        metin,
+        flags=re.IGNORECASE,
+    )
+    sure_bulunan = " ".join(sure_m.group(1).split()) if sure_m else ""
+
+    parcalar = []
+    if tarih_bulunan:
+        parcalar.append(tarih_bulunan)
+    if sure_bulunan and sure_bulunan.lower() not in tarih_bulunan.lower():
+        parcalar.append(sure_bulunan)
+
+    if parcalar:
+        return "  •  ".join(parcalar)
+
+    # Açıklamada kesin tarih yoksa başlıkta yıl/yaz geçiyorsa onu belirt
+    yil_m = re.search(r"\b(202\d)\b", f"{baslik} {metin[:400]}")
+    if yil_m and any(w in tr_kucult(baslik) for w in ("yaz", "summer")):
+        return f"Yaz {yil_m.group(1)} (kesin gün belirtilmemiş)"
+
+    return "İlanda tarih aralığı belirtilmemiş"
+
+
+def son_basvuru_cikar(aciklama, ilan_tarihi=""):
+    """Açıklamada son başvuru tarihi varsa çeker, yoksa ilan tarihini döndürür."""
+    metin = html_temizle(aciklama or "", max_uzunluk=6000)
+    m = re.search(
+        r"(?:son\s+başvuru(?:\s+tarihi)?|application\s+deadline|deadline)\s*[:：\-]\s*([^\n.;]{3,45})",
+        metin,
+        flags=re.IGNORECASE,
+    )
+    if m:
+        return f"Son Başvuru: {m.group(1).strip()}"
+    if ilan_tarihi:
+        return ilan_tarihi
+    return "Belirtilmemiş"
 
 
 def _metinden_sehirler(metin, riskli_buyuk_harf=False):
@@ -165,8 +330,8 @@ def sehirleri_birlestir(ham_konum, baslik="", aciklama="", varsayilan="Türkiye 
             sehirler.append(s)
 
     if aciklama:
-        aciklama_sehirler = _metinden_sehirler(aciklama, riskli_buyuk_harf=True)
-        # Açıklamada 6'dan fazla şehir geçiyorsa genelde "Türkiye geneli şubeler" bilgisidir
+        temiz_aciklama = html_temizle(aciklama, max_uzunluk=6000) if html_kirli_mi(aciklama) else aciklama
+        aciklama_sehirler = _metinden_sehirler(temiz_aciklama, riskli_buyuk_harf=True)
         if 0 < len(aciklama_sehirler) <= 6:
             for s in aciklama_sehirler:
                 if s not in sehirler:
@@ -241,7 +406,8 @@ def staj_tipi_tespit(baslik, ek_metin="", aciklama=""):
     if baslik_tip != "belirsiz":
         return baslik_tip
     if aciklama:
-        return _metinden_tip_bul(aciklama, aciklama_modu=True)
+        temiz = html_temizle(aciklama, max_uzunluk=6000) if html_kirli_mi(aciklama) else aciklama
+        return _metinden_tip_bul(temiz, aciklama_modu=True)
     return "belirsiz"
 
 
@@ -368,7 +534,8 @@ def aciklamasiz_ilanlari_getir(limit=15):
 
 
 def ilan_detay_guncelle(ilan_id, aciklama, konum=None, staj_tipi=None):
-    guncelleme = {"aciklama": aciklama or ""}
+    temiz_aciklama = html_temizle(aciklama or "") if aciklama else ""
+    guncelleme = {"aciklama": temiz_aciklama}
     if konum:
         guncelleme["konum"] = konum
     if staj_tipi:
@@ -522,7 +689,7 @@ def ilanlari_kaydet(ilanlar):
             if link in mevcut_linkler:
                 continue
 
-            aciklama = ilan.get("aciklama", "") or ""
+            aciklama = html_temizle(ilan.get("aciklama", "") or "")
             staj_tipi = ilan.get("staj_tipi") or staj_tipi_tespit(
                 ilan["baslik"], ilan.get("sirket", ""), aciklama
             )
@@ -579,7 +746,7 @@ def ilanlari_kaydet(ilanlar):
         }
 
         for ilan in ilanlar:
-            aciklama = ilan.get("aciklama", "") or ""
+            aciklama = html_temizle(ilan.get("aciklama", "") or "")
             staj_tipi = ilan.get("staj_tipi") or staj_tipi_tespit(
                 ilan["baslik"], ilan.get("sirket", ""), aciklama
             )
@@ -693,7 +860,13 @@ def tum_ham_ilanlari_getir():
 
     for ilan in satirlar:
         ilan["okundu"] = bool(ilan.get("okundu", True))
-        ilan["aciklama"] = ilan.get("aciklama") or ""
+        ham_aciklama = ilan.get("aciklama") or ""
+        ilan["_html_kirli"] = html_kirli_mi(ham_aciklama)
+        ilan["aciklama"] = html_temizle(ham_aciklama) if ilan["_html_kirli"] else ham_aciklama
+        if ilan["aciklama"]:
+            ilan["konum"] = sehirleri_birlestir(
+                ilan.get("konum", "Türkiye / Genel"), ilan["baslik"], ilan["aciklama"]
+            )
         ilan["staj_tipi"] = ilan.get("staj_tipi") or staj_tipi_tespit(
             ilan["baslik"], ilan.get("sirket", ""), ilan["aciklama"]
         )
@@ -767,7 +940,6 @@ def ilanlari_filtrele(
             sonuclar.append(ilan)
 
     oncelik = {"yaz": 0, "kisa_donem": 1, "belirsiz": 2, "uzun_donem": 3}
-    # Okunmamış (yeni) ilanlar her zaman en üstte görünür
     sonuclar.sort(
         key=lambda x: (
             0 if not x.get("okundu", True) else 1,

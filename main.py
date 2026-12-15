@@ -27,6 +27,9 @@ from database import (
     veritabanini_temizle,
     sehirleri_birlestir,
     staj_tipi_tespit,
+    tarih_ve_sure_cikar,
+    son_basvuru_cikar,
+    html_temizle,
     tr_kucult,
 )
 
@@ -613,7 +616,6 @@ class StajTakipApp(ctk.CTk):
         self.sistem_durumu = durum
         self._bulut_rozetini_guncelle()
 
-        # Sessiz yenilemede yeni ilan yoksa açık kartları kapatmamak için yeniden çizme
         if sessiz and len(yeni_liste) == eski_id_sayisi and not ozel_mesaj:
             return
         self.listeyi_ciz(ozel_mesaj=ozel_mesaj)
@@ -940,16 +942,57 @@ class StajTakipApp(ctk.CTk):
 
         # Aşağı açılan detay alanı (başlangıçta gizli)
         detay_kutu = ctk.CTkFrame(kart, fg_color="#1f232b", corner_radius=8)
-        detay_meta = ctk.CTkLabel(
+
+        # Açıklamanın üstündeki yapılandırılmış özet bilgi kutusu
+        ozet_kutu = ctk.CTkFrame(
             detay_kutu,
+            fg_color="#161b22",
+            corner_radius=8,
+            border_width=1,
+            border_color="#2d3748",
+        )
+        ozet_kutu.pack(fill="x", padx=12, pady=(12, 8))
+
+        bilgi_sehir = ctk.CTkLabel(
+            ozet_kutu,
             text="",
-            font=("Segoe UI", 11, "bold"),
+            font=("Segoe UI", 12, "bold"),
             text_color="#93c5fd",
             anchor="w",
             justify="left",
-            wraplength=980,
+            wraplength=920,
         )
-        detay_meta.pack(anchor="w", padx=14, pady=(10, 6))
+        bilgi_sehir.pack(anchor="w", padx=12, pady=(8, 2))
+
+        bilgi_tarih = ctk.CTkLabel(
+            ozet_kutu,
+            text="",
+            font=("Segoe UI", 12, "bold"),
+            text_color="#fcd34d",
+            anchor="w",
+            justify="left",
+            wraplength=920,
+        )
+        bilgi_tarih.pack(anchor="w", padx=12, pady=2)
+
+        bilgi_meta = ctk.CTkLabel(
+            ozet_kutu,
+            text="",
+            font=("Segoe UI", 11),
+            text_color="#94a3b8",
+            anchor="w",
+            justify="left",
+            wraplength=920,
+        )
+        bilgi_meta.pack(anchor="w", padx=12, pady=(2, 8))
+
+        ctk.CTkLabel(
+            detay_kutu,
+            text="İlan Açıklaması",
+            font=("Segoe UI", 12, "bold"),
+            text_color="#cbd5e1",
+            anchor="w",
+        ).pack(anchor="w", padx=14, pady=(4, 4))
 
         detay_metin_etiket = ctk.CTkLabel(
             detay_kutu,
@@ -958,9 +1001,9 @@ class StajTakipApp(ctk.CTk):
             text_color="#e2e8f0",
             anchor="w",
             justify="left",
-            wraplength=980,
+            wraplength=920,
         )
-        detay_metin_etiket.pack(anchor="w", padx=14, pady=(0, 12))
+        detay_metin_etiket.pack(anchor="w", padx=14, pady=(0, 14))
 
         durum_sozluk = {"acik": False, "cekiliyor": False}
 
@@ -976,18 +1019,28 @@ class StajTakipApp(ctk.CTk):
                 ).start()
 
         def detay_icerigini_yaz():
+            aciklama = html_temizle(ilan.get("aciklama") or "")
+            ilan["aciklama"] = aciklama
+
             eklenme = ilan.get("eklenme_tarihi") or "-"
-            tip_ad = TIP_ETIKETLERI.get(ilan.get("staj_tipi"), ("Belirsiz", ""))[0]
-            detay_meta.configure(
-                text=f"Şehirler: {ilan['konum']}   •   Dönem: {tip_ad}   •   Eklenme: {eklenme}"
+            tip_ad = TIP_ETIKETLERI.get(ilan.get("staj_tipi"), ("Dönem Belirsiz", ""))[0]
+            tarih_araligi = tarih_ve_sure_cikar(aciklama, ilan["baslik"])
+            son_basvuru = son_basvuru_cikar(aciklama, ilan.get("tarih", ""))
+
+            bilgi_sehir.configure(text=f"📍 Şehirler:  {ilan['konum']}")
+            bilgi_tarih.configure(text=f"📅 Tarih / Süre:  {tarih_araligi}")
+            bilgi_meta.configure(
+                text=f"🗓️ Dönem: {tip_ad}   •   ⏳ İlan / Başvuru: {son_basvuru}   •   Sisteme Eklenme: {eklenme}"
             )
-            aciklama = (ilan.get("aciklama") or "").strip()
+
             if aciklama:
-                gosterilecek = aciklama[:2400] + (
-                    "\n\n... (devamı için sağdaki 'İlana Git' butonunu kullan)"
-                    if len(aciklama) > 2400
-                    else ""
-                )
+                if len(aciklama) > 3200:
+                    gosterilecek = (
+                        aciklama[:3200].rsplit(" ", 1)[0]
+                        + "...\n\n(Devamı için sağdaki 'İlana Git' butonunu kullanabilirsin)"
+                    )
+                else:
+                    gosterilecek = aciklama
                 detay_metin_etiket.configure(text=gosterilecek)
             else:
                 detay_metin_etiket.configure(
@@ -1001,7 +1054,7 @@ class StajTakipApp(ctk.CTk):
 
             def is_parcacigi():
                 try:
-                    aciklama = ilan_detay_cek(ilan["link"], playwright_izin=True)
+                    aciklama = html_temizle(ilan_detay_cek(ilan["link"], playwright_izin=True))
                     if aciklama:
                         yeni_konum = sehirleri_birlestir(
                             ilan.get("konum", ""), ilan["baslik"], aciklama
@@ -1056,7 +1109,17 @@ class StajTakipApp(ctk.CTk):
                 detay_kutu.pack(fill="x", padx=14, pady=(0, 12))
                 ok_etiket.configure(text="▾")
                 durum_sozluk["acik"] = True
-                if not (ilan.get("aciklama") or "").strip():
+
+                # Eski kayıtta HTML etiketi kaldıysa temiz halini buluta da sessizce yaz
+                if ilan.get("_html_kirli"):
+                    ilan["_html_kirli"] = False
+                    threading.Thread(
+                        target=ilan_detay_guncelle,
+                        args=(ilan["id"], ilan["aciklama"]),
+                        kwargs={"konum": ilan["konum"], "staj_tipi": ilan["staj_tipi"]},
+                        daemon=True,
+                    ).start()
+                elif not (ilan.get("aciklama") or "").strip():
                     canli_detay_cek()
 
         def tiklama_bagla_ozyinelemeli(widget):
@@ -1066,7 +1129,7 @@ class StajTakipApp(ctk.CTk):
 
         tiklama_bagla_ozyinelemeli(sol_kutu)
 
-        # Sağ aksiyon butonları (karta tıklama olayından bağımsız)
+        # Sağ aksiyon butonları
         buton_kutu = ctk.CTkFrame(ust_govde, fg_color="transparent")
         buton_kutu.pack(side="right", padx=12, pady=10)
 
