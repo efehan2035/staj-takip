@@ -1,12 +1,13 @@
 import json
 import random
 import re
+import threading
 import time
 from datetime import datetime
 import requests
 from urllib.parse import quote, urljoin, urlparse
 from bs4 import BeautifulSoup
-from database import tr_kucult, sehir_bul, staj_tipi_tespit
+from database import tr_kucult, sehir_bul, sehirleri_birlestir, staj_tipi_tespit
 
 try:
     from playwright.sync_api import sync_playwright
@@ -25,6 +26,7 @@ HEADERS = {
 
 SON_LINKEDIN_ISTEGI = 0
 LINKEDIN_BEKLEME_SURESI = 25  # saniye
+DETAY_PLAYWRIGHT_KILIT = threading.Lock()
 
 KARA_LISTE_DESENLER = [
     r"\bbaro\w*", r"\bavukat\w*", r"\bhukuk\w*", r"\badliye\b", r"\bdurusma\b",
@@ -118,7 +120,6 @@ def eski_yil_mi(baslik):
     if en_buyuk_yil < simdi.year:
         return True
 
-    # Eylül ve sonrasında o yılın yaz dönemi bitmiş sayılır (gelecek yıl yoksa ele)
     if en_buyuk_yil == simdi.year and simdi.month >= 9:
         norm = tr_kucult(baslik)
         if any(w in norm for w in ("yaz", "summer")):
@@ -190,21 +191,6 @@ def _sirket_adi_sec(kart, satirlar, baslik, varsayilan):
 
     return varsayilan
 
-    # 2. Satırlardan temiz şirket adını seç
-    for s in satirlar:
-        s_norm = tr_kucult(s)
-        if s_norm == baslik_norm or s_norm in SIRKET_OLMAYAN:
-            continue
-        if len(s) < 2 or len(s) > 65:
-            continue
-        if s_norm.startswith(("son ", "basvuru", "yayin", "score", "%")):
-            continue
-        if re.fullmatch(r"[\d.,%+\s/-]+", s):
-            continue
-        return s
-
-    return varsayilan
-
 
 def _kucuk_kart_bul(a):
     kapsayici = a
@@ -221,7 +207,7 @@ def _kucuk_kart_bul(a):
 
 
 def _menuleri_temizle(soup):
-    for etiket in soup.find_all(["header", "footer", "nav", "script", "style", "noscript"]):
+    for etiket in soup.find_all(["header", "footer", "nav", "script", "style", "noscript", "aside"]):
         etiket.decompose()
     return soup
 
@@ -237,6 +223,267 @@ def _satirlari_temizle(metin):
         if temiz not in satirlar:
             satirlar.append(temiz)
     return satirlar
+
+
+def _aciklama_temizle(ham_metin, max_uzunluk=3500):
+    if not ham_metin:
+        return ""
+    satirlar = []
+    onceki = ""
+    for s in ham_metin.splitlines():
+        temiz = " ".join(s.split()).strip()
+        if not temiz:
+            if satirlar and satirlar[-1] != "":
+                satirlar.append("")
+            continue
+        norm = tr_kucult(temiz)
+        if norm in GURULTU_SATIRLAR or norm in {"daha fazla goster", "daha az goster", "show more", "show less"}:
+            continue
+        if temiz == onceki:
+            continue
+        satirlar.append(temiz)
+        onceki = temiz
+
+    sonuc = "\n".join(satirlar).strip()
+    sonuc = re.sub(r"\n{3,}", "\n\n", sonuc)
+    if len(sonuc) > max_uzunluk:
+        sonuc = sonuc[:max_uzunluk].rsplit(" ", 1)[0] + "..."
+    return sonuc
+
+
+def _html_icinden_aciklama_cikar(html):
+    soup = BeautifulSoup(html, "html.parser")
+
+    # 1. JSON-LD JobPosting description varsa en temiz kaynak budur
+    for script in soup.find_all("script", type="application/ld+json"):
+        try:
+            veri = json.loads(script.string or "")
+            kuyruk = veri if isinstance(veri, list) else [veri]
+            while kuyruk:
+                oge = kuyruk.pop(0)
+                if not isinstance(oge, dict):
+                    continue
+                if "@graph" in oge and isinstance(oge["@graph"], list):
+                    kuyruk.extend(oge["@graph"])
+                if oge.get("@type") == "JobPosting" and oge.get("description"):
+                    desc_html = str(oge["description"])
+                    temiz = _aciklama_temizle(
+                        BeautifulSoup(desc_html, "html.parser").get_text("\n")
+                    )
+                    if len(temiz) >= 80:
+                        return temiz
+        except Exception:
+            continue
+
+    # 2. Bilinen ilan açıklaması seçicileri (LinkedIn, Youthall, Toptalent)
+    seciciler = [
+        ".show-more-less-html__markup",
+        ".description__text",
+        "[class*='job-description']",
+        "[class*='jobDescription']",
+        "[class*='description-content']",
+        "[class*='program-detail']",
+        "[class*='detail-content']",
+        "article",
+        "main",
+    ]
+    _menuleri_temizle(soup)
+    for secici in seciciler:
+        el = soup.select_one(secici)
+        if el:
+            metin = _aciklama_temizle(el.get_text("\n"))
+            if len(metin) >= 120:
+                return metin
+
+    return ""
+
+
+def ilan_detay_cek(link, page=None, playwright_izin=False):
+    """Tek bir ilanın sayfasından açıklama metnini çeker (önce hızlı HTTP, gerekirse Playwright)."""
+    if not link:
+        return ""
+
+    # 1. LinkedIn için hafif misafir detay ucu (tarayıcı açmadan çalışır)
+    if "linkedin.com" in link.lower():
+        m = re.search(r"(\d{7,12})(?:/?$)", link.split("?")[0].rstrip("/"))
+        if m:
+            job_id = m.group(1)
+            try:
+                resp = requests.get(
+                    f"https://www.linkedin.com/jobs-guest/jobs/api/jobPosting/{job_id}",
+                    headers=HEADERS,
+                    timeout=12,
+                )
+                if resp.status_code == 200:
+                    metin = _html_icinden_aciklama_cikar(resp.text)
+                    if metin:
+                        return metin
+            except Exception:
+                pass
+
+    # 2. Doğrudan hızlı HTTP isteği (Youthall / Toptalent / diğerleri)
+    try:
+        resp = requests.get(link, headers=HEADERS, timeout=12)
+        if resp.status_code == 200:
+            metin = _html_icinden_aciklama_cikar(resp.text)
+            if len(metin) >= 150:
+                return metin
+    except Exception:
+        pass
+
+    # 3. Açık bir Playwright sayfası varsa oradan oku
+    if page is not None:
+        try:
+            page.goto(link, wait_until="domcontentloaded", timeout=22000)
+            time.sleep(random.uniform(1.2, 2.0))
+            return _html_icinden_aciklama_cikar(page.content())
+        except Exception:
+            return ""
+
+    # 4. Tekil canlı çekim istendiyse (ör. kullanıcı eski karta tıkladığında) kısa headless aç
+    if playwright_izin and PLAYWRIGHT_HAZIR:
+        with DETAY_PLAYWRIGHT_KILIT:
+            try:
+                with sync_playwright() as p:
+                    browser = p.chromium.launch(
+                        headless=True,
+                        args=["--disable-blink-features=AutomationControlled"],
+                    )
+                    try:
+                        context = browser.new_context(
+                            locale="tr-TR",
+                            viewport={"width": 1366, "height": 900},
+                            user_agent=HEADERS["User-Agent"],
+                        )
+                        p_sayfa = context.new_page()
+                        p_sayfa.goto(link, wait_until="domcontentloaded", timeout=22000)
+                        time.sleep(1.6)
+                        return _html_icinden_aciklama_cikar(p_sayfa.content())
+                    finally:
+                        browser.close()
+            except Exception:
+                return ""
+
+    return ""
+
+
+def ilanlari_zenginlestir(ilanlar, mevcut_linkler=None, max_detay=25, ilerleme_callback=None):
+    """Yalnızca veritabanında olmayan yeni ilanların detay metnini okuyup şehir ve dönemi günceller."""
+    mevcut_linkler = mevcut_linkler or set()
+    yeni_adaylar = [i for i in ilanlar if i.get("link") and i["link"] not in mevcut_linkler]
+    if not yeni_adaylar:
+        return ilanlar
+
+    hedefler = yeni_adaylar[:max_detay]
+    toplam = len(hedefler)
+    playwright_gerekenler = []
+
+    # Önce hızlı HTTP ile çekebildiklerimizi çek
+    for idx, ilan in enumerate(hedefler, 1):
+        if ilerleme_callback:
+            ilerleme_callback(f"Yeni ilan açıklamaları okunuyor ({idx}/{toplam})...")
+        aciklama = ilan_detay_cek(ilan["link"], page=None, playwright_izin=False)
+        if aciklama:
+            ilan["aciklama"] = aciklama
+            ilan["konum"] = sehirleri_birlestir(ilan.get("konum", ""), ilan["baslik"], aciklama)
+            ilan["staj_tipi"] = staj_tipi_tespit(ilan["baslik"], ilan.get("sirket", ""), aciklama)
+            time.sleep(random.uniform(0.6, 1.2))
+        else:
+            playwright_gerekenler.append(ilan)
+
+    # JS ile yüklenen sayfalar kaldıysa tek bir Playwright oturumunda oku
+    if playwright_gerekenler and PLAYWRIGHT_HAZIR:
+        try:
+            with sync_playwright() as p:
+                browser = p.chromium.launch(
+                    headless=True,
+                    args=["--disable-blink-features=AutomationControlled"],
+                )
+                try:
+                    context = browser.new_context(
+                        locale="tr-TR",
+                        viewport={"width": 1366, "height": 900},
+                        user_agent=HEADERS["User-Agent"],
+                    )
+                    page = context.new_page()
+                    for idx, ilan in enumerate(playwright_gerekenler, 1):
+                        if ilerleme_callback:
+                            ilerleme_callback(
+                                f"Detay sayfaları okunuyor ({idx}/{len(playwright_gerekenler)})..."
+                            )
+                        aciklama = ilan_detay_cek(ilan["link"], page=page)
+                        if aciklama:
+                            ilan["aciklama"] = aciklama
+                            ilan["konum"] = sehirleri_birlestir(
+                                ilan.get("konum", ""), ilan["baslik"], aciklama
+                            )
+                            ilan["staj_tipi"] = staj_tipi_tespit(
+                                ilan["baslik"], ilan.get("sirket", ""), aciklama
+                            )
+                finally:
+                    browser.close()
+        except Exception:
+            pass
+
+    return ilanlar
+
+
+def eksik_aciklamalari_doldur(ilanlar, ilerleme_callback=None):
+    """Mevcut veritabanında açıklaması boş kalmış ilanları parça parça doldurur."""
+    guncellenenler = []
+    if not ilanlar:
+        return guncellenenler
+
+    playwright_gerekenler = []
+    for idx, ilan in enumerate(ilanlar, 1):
+        if ilerleme_callback:
+            ilerleme_callback(f"Eski ilan detayları tamamlanıyor ({idx}/{len(ilanlar)})...")
+        aciklama = ilan_detay_cek(ilan["link"], page=None, playwright_izin=False)
+        if aciklama:
+            yeni_konum = sehirleri_birlestir(ilan.get("konum", ""), ilan["baslik"], aciklama)
+            yeni_tip = staj_tipi_tespit(ilan["baslik"], ilan.get("sirket", ""), aciklama)
+            guncellenenler.append((ilan["id"], aciklama, yeni_konum, yeni_tip))
+            time.sleep(random.uniform(0.7, 1.3))
+        else:
+            playwright_gerekenler.append(ilan)
+
+    if playwright_gerekenler and PLAYWRIGHT_HAZIR:
+        try:
+            with sync_playwright() as p:
+                browser = p.chromium.launch(
+                    headless=True,
+                    args=["--disable-blink-features=AutomationControlled"],
+                )
+                try:
+                    context = browser.new_context(
+                        locale="tr-TR",
+                        viewport={"width": 1366, "height": 900},
+                        user_agent=HEADERS["User-Agent"],
+                    )
+                    page = context.new_page()
+                    for ilan in playwright_gerekenler:
+                        aciklama = ilan_detay_cek(ilan["link"], page=page)
+                        if aciklama:
+                            yeni_konum = sehirleri_birlestir(
+                                ilan.get("konum", ""), ilan["baslik"], aciklama
+                            )
+                            yeni_tip = staj_tipi_tespit(
+                                ilan["baslik"], ilan.get("sirket", ""), aciklama
+                            )
+                            guncellenenler.append((ilan["id"], aciklama, yeni_konum, yeni_tip))
+                        else:
+                            guncellenenler.append((
+                                ilan["id"],
+                                "Açıklama metni kaynaktan otomatik okunamadı; detaylar için İlana Git butonunu kullanabilirsin.",
+                                ilan.get("konum"),
+                                ilan.get("staj_tipi"),
+                            ))
+                finally:
+                    browser.close()
+        except Exception:
+            pass
+
+    return guncellenenler
 
 
 def _sayfa_ac_ve_icerik_al(page, url, bekleme_secici=None, bekleme_ms=10000):
@@ -285,16 +532,22 @@ def _json_ld_ilanlari_cikar(soup, kaynak_adi, varsayilan_konum):
                 if isinstance(addr, dict):
                     ham_konum = addr.get("addressRegion") or addr.get("addressLocality") or ""
                     konum = sehir_bul(ham_konum, str(ham_konum).strip() or varsayilan_konum)
+            aciklama = ""
+            if veri.get("description"):
+                aciklama = _aciklama_temizle(
+                    BeautifulSoup(str(veri["description"]), "html.parser").get_text("\n")
+                )
             tarih = str(veri.get("datePosted", ""))[:10]
             if baslik and link and ilan_uygun_mu(baslik, sirket, link):
                 bulunanlar.append({
                     "kaynak": kaynak_adi,
                     "baslik": baslik,
                     "sirket": sirket,
-                    "konum": konum,
+                    "konum": sehirleri_birlestir(konum, baslik, aciklama, varsayilan_konum),
                     "tarih": tarih,
                     "link": link.split("?")[0],
-                    "staj_tipi": staj_tipi_tespit(baslik, sirket),
+                    "aciklama": aciklama,
+                    "staj_tipi": staj_tipi_tespit(baslik, sirket, aciklama),
                 })
 
     for script in soup.find_all("script", type="application/ld+json"):
@@ -404,6 +657,7 @@ def youthall_tara(page, anahtar_kelimeler, sehir):
                     "konum": konum,
                     "tarih": tarih,
                     "link": tam_link,
+                    "aciklama": "",
                     "staj_tipi": staj_tipi_tespit(baslik, kart_metin),
                 })
                 if len(ilanlar) >= 40:
@@ -489,6 +743,7 @@ def toptalent_tara(page, anahtar_kelimeler, sehir):
                     "konum": konum,
                     "tarih": tarih,
                     "link": tam_link,
+                    "aciklama": "",
                     "staj_tipi": staj_tipi_tespit(baslik, kart_metin),
                 })
                 if len(ilanlar) >= 35:
@@ -531,6 +786,7 @@ def _linkedin_kartlari_ayristir(html, varsayilan_konum):
             "konum": konum,
             "tarih": tarih_el.get_text(strip=True) if tarih_el else "",
             "link": tam_link,
+            "aciklama": "",
             "staj_tipi": staj_tipi_tespit(baslik, sirket),
         })
         if len(ilanlar) >= 25:
@@ -548,7 +804,6 @@ def linkedin_gizli_tara(browser, anahtar_kelimeler, sehir):
 
     SON_LINKEDIN_ISTEGI = time.time()
 
-    # Birden fazla kelime seçildiyse LinkedIn'i yormadan tek OR sorgusuyla ara
     if len(anahtar_kelimeler) == 1:
         sorgu = anahtar_kelimeler[0]
     else:

@@ -2,12 +2,13 @@ import os
 import re
 import sqlite3
 from contextlib import closing
-from datetime import datetime
+from datetime import datetime, timezone, timedelta
 import requests
 
 KLASOR = os.path.dirname(os.path.abspath(__file__))
 DB_YOLU = os.path.join(KLASOR, "stajlar.db")
 ENV_YOLU = os.path.join(KLASOR, ".env")
+TR_SAAT_DILIMI = timezone(timedelta(hours=3))
 
 
 def _env_yukle():
@@ -39,8 +40,8 @@ def bulut_aktif_mi():
     return bool(SUPABASE_URL and SUPABASE_KEY)
 
 
-def _supabase_tablo_url():
-    return f"{SUPABASE_URL}/rest/v1/ilanlar"
+def _supabase_tablo_url(tablo="ilanlar"):
+    return f"{SUPABASE_URL}/rest/v1/{tablo}"
 
 
 def _supabase_headers(ek_headers=None):
@@ -48,7 +49,6 @@ def _supabase_headers(ek_headers=None):
         "apikey": SUPABASE_KEY,
         "Content-Type": "application/json",
     }
-    # Legacy JWT (eyJ...) anahtarı ise Bearer ekle; yeni sb_secret_ anahtarında apikey yeterli
     if SUPABASE_KEY.startswith("eyJ"):
         headers["Authorization"] = f"Bearer {SUPABASE_KEY}"
     if ek_headers:
@@ -58,7 +58,7 @@ def _supabase_headers(ek_headers=None):
 
 GENEL_KONUM_KELIMELERI = {
     "turkiye", "turkey", "genel", "tum", "belirtilmemis",
-    "uzaktan", "remote", "hibrit", "hybrid", "online",
+    "uzaktan", "remote", "hibrit", "hybrid", "online", "coklu", "sehir",
 }
 
 ILLER = {
@@ -108,6 +108,7 @@ ILCE_IL = {
     "nilufer": "Bursa", "inegol": "Bursa", "osmangazi": "Bursa", "gemlik": "Bursa",
 }
 
+BELIRSIZ_SEHIR_KELIMELERI = {"van", "aydin", "agri", "ordu", "batman", "mus", "kars", "bolu"}
 TUM_SEHIR_ANAHTARLARI = set(ILLER.keys()) | set(ILCE_IL.keys())
 
 GENEL_SIRKETLER = {
@@ -129,42 +130,118 @@ def tr_kucult(metin):
     return metin
 
 
+def _metinden_sehirler(metin, riskli_buyuk_harf=False):
+    if not metin:
+        return []
+    bulunanlar = []
+    for ham in re.findall(r"[A-Za-zÇĞİÖŞÜçğıöşü]+", metin):
+        norm = tr_kucult(ham)
+        il = ILLER.get(norm) or ILCE_IL.get(norm)
+        if not il:
+            continue
+        if riskli_buyuk_harf and norm in BELIRSIZ_SEHIR_KELIMELERI:
+            if not ham[0].isupper():
+                continue
+        if il not in bulunanlar:
+            bulunanlar.append(il)
+    return bulunanlar
+
+
 def sehir_bul(metin, varsayilan="Türkiye / Genel"):
-    kelimeler = re.findall(r"[a-z]+", tr_kucult(metin))
-    for k in kelimeler:
-        if k in ILLER:
-            return ILLER[k]
-        if k in ILCE_IL:
-            return ILCE_IL[k]
-    return varsayilan
+    sehirler = _metinden_sehirler(metin, riskli_buyuk_harf=False)
+    if not sehirler:
+        return varsayilan
+    return ", ".join(sehirler[:5])
 
 
-def staj_tipi_tespit(baslik, ek_metin=""):
-    """İlanı 'yaz', 'kisa_donem', 'uzun_donem' veya 'belirsiz' olarak ayırır."""
-    metin = tr_kucult(f"{baslik} {ek_metin}")
+def sehirleri_birlestir(ham_konum, baslik="", aciklama="", varsayilan="Türkiye / Genel"):
+    """Konum, başlık ve açıklama metnindeki tüm şehirleri güvenli biçimde birleştirir."""
+    sehirler = []
+    for s in _metinden_sehirler(ham_konum, riskli_buyuk_harf=False):
+        if s not in sehirler:
+            sehirler.append(s)
+    for s in _metinden_sehirler(baslik, riskli_buyuk_harf=True):
+        if s not in sehirler:
+            sehirler.append(s)
+
+    if aciklama:
+        aciklama_sehirler = _metinden_sehirler(aciklama, riskli_buyuk_harf=True)
+        # Açıklamada 6'dan fazla şehir geçiyorsa genelde "Türkiye geneli şubeler" bilgisidir
+        if 0 < len(aciklama_sehirler) <= 6:
+            for s in aciklama_sehirler:
+                if s not in sehirler:
+                    sehirler.append(s)
+        elif len(aciklama_sehirler) > 6 and not sehirler:
+            return "Türkiye / Genel (Çoklu Şehir)"
+
+    if not sehirler:
+        return ham_konum if (ham_konum and not konum_genel_mi(ham_konum)) else varsayilan
+    return ", ".join(sehirler[:5])
+
+
+def _metinden_tip_bul(metin, aciklama_modu=False):
+    norm = tr_kucult(metin)
+    if not norm:
+        return "belirsiz"
 
     yaz_ifadeler = (
         "yaz staj", "yaz donem", "yaz program", "yaz okulu", "yaz 20",
         "summer intern", "summer internship", "summer program", "summer talent",
-        "summer camp", "summer school", "summer 20", "haziran", "temmuz", "agustos",
+        "summer camp", "summer school", "summer 20",
     )
     kisa_ifadeler = (
         "kisa donem", "short term", "short-term", "zorunlu staj",
-        "30 is gunu", "20 is gunu", "40 is gunu", "donemlik staj",
+        "zorunlu yaz", "30 is gunu", "20 is gunu", "40 is gunu",
+        "donemlik staj", "mandatory intern", "1 aylik staj", "2 aylik staj",
     )
     uzun_ifadeler = (
         "uzun donem", "long term", "long-term", "part time", "part-time",
         "yari zamanli", "haftada 3", "haftada 4", "haftada 2", "kis donem",
         "yil boyu", "donem ici", "en az 3 gun", "minimum 3 gun",
-        "6 aylik", "12 aylik",
+        "haftada en az 3", "haftada en az 2", "haftada en az 4",
+        "6 aylik", "12 aylik", "6 months", "12 months",
+        "minimum 6 ay", "en az 6 ay", "winter intern", "wintern",
     )
 
-    if any(y in metin for y in yaz_ifadeler):
+    yaz_aylari = sum(
+        1 for ay in ("haziran", "temmuz", "agustos", "june", "july", "august")
+        if re.search(rf"\b{ay}\b", norm)
+    )
+
+    acik_yaz = any(y in norm for y in yaz_ifadeler)
+    yaz_var = acik_yaz or (yaz_aylari >= 2 if aciklama_modu else yaz_aylari >= 1)
+    kisa_var = any(k in norm for k in kisa_ifadeler)
+    uzun_var = any(u in norm for u in uzun_ifadeler)
+
+    if aciklama_modu:
+        if acik_yaz:
+            return "yaz"
+        if uzun_var and not kisa_var:
+            return "uzun_donem"
+        if yaz_var:
+            return "yaz"
+        if kisa_var:
+            return "kisa_donem"
+        if uzun_var:
+            return "uzun_donem"
+        return "belirsiz"
+
+    if yaz_var:
         return "yaz"
-    if any(k in metin for k in kisa_ifadeler):
+    if kisa_var:
         return "kisa_donem"
-    if any(u in metin for u in uzun_ifadeler):
+    if uzun_var:
         return "uzun_donem"
+    return "belirsiz"
+
+
+def staj_tipi_tespit(baslik, ek_metin="", aciklama=""):
+    """Önce başlığa bakar; belirsizse ilan açıklamasının tamamını okuyup karar verir."""
+    baslik_tip = _metinden_tip_bul(f"{baslik} {ek_metin}", aciklama_modu=False)
+    if baslik_tip != "belirsiz":
+        return baslik_tip
+    if aciklama:
+        return _metinden_tip_bul(aciklama, aciklama_modu=True)
     return "belirsiz"
 
 
@@ -193,7 +270,7 @@ def _baglan():
 def veritabani_hazirla():
     if bulut_aktif_mi():
         resp = requests.get(
-            _supabase_tablo_url(),
+            _supabase_tablo_url("ilanlar"),
             params={"select": "id", "limit": 1},
             headers=_supabase_headers(),
             timeout=15,
@@ -217,23 +294,217 @@ def veritabani_hazirla():
                 staj_tipi TEXT DEFAULT 'belirsiz',
                 ilan_anahtari TEXT DEFAULT '',
                 not_metni TEXT DEFAULT '',
-                basvuru_tarihi TEXT DEFAULT ''
+                basvuru_tarihi TEXT DEFAULT '',
+                aciklama TEXT DEFAULT '',
+                okundu INTEGER DEFAULT 0
+            )
+            """
+        )
+        for col_sql in (
+            "ALTER TABLE ilanlar ADD COLUMN aciklama TEXT DEFAULT ''",
+            "ALTER TABLE ilanlar ADD COLUMN okundu INTEGER DEFAULT 1",
+        ):
+            try:
+                conn.execute(col_sql)
+            except Exception:
+                pass
+
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS sistem_durumu (
+                id INTEGER PRIMARY KEY,
+                son_bulut_tarama TEXT,
+                son_yeni_sayisi INTEGER DEFAULT 0,
+                son_ozet TEXT DEFAULT ''
             )
             """
         )
         conn.commit()
 
 
+def mevcut_linkleri_getir():
+    if bulut_aktif_mi():
+        resp = requests.get(
+            _supabase_tablo_url("ilanlar"),
+            params={"select": "link", "limit": 5000},
+            headers=_supabase_headers(),
+            timeout=15,
+        )
+        resp.raise_for_status()
+        return {r["link"] for r in resp.json() if r.get("link")}
+
+    with closing(_baglan()) as conn:
+        rows = conn.execute("SELECT link FROM ilanlar").fetchall()
+        return {r["link"] for r in rows if r["link"]}
+
+
+def aciklamasiz_ilanlari_getir(limit=15):
+    if bulut_aktif_mi():
+        resp = requests.get(
+            _supabase_tablo_url("ilanlar"),
+            params={
+                "select": "id,link,baslik,sirket,konum,kaynak,staj_tipi",
+                "or": "(aciklama.is.null,aciklama.eq.)",
+                "order": "id.desc",
+                "limit": limit,
+            },
+            headers=_supabase_headers(),
+            timeout=15,
+        )
+        resp.raise_for_status()
+        return resp.json()
+
+    with closing(_baglan()) as conn:
+        rows = conn.execute(
+            """
+            SELECT id, link, baslik, sirket, konum, kaynak, staj_tipi
+            FROM ilanlar
+            WHERE aciklama IS NULL OR aciklama = ''
+            ORDER BY id DESC LIMIT ?
+            """,
+            (limit,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def ilan_detay_guncelle(ilan_id, aciklama, konum=None, staj_tipi=None):
+    guncelleme = {"aciklama": aciklama or ""}
+    if konum:
+        guncelleme["konum"] = konum
+    if staj_tipi:
+        guncelleme["staj_tipi"] = staj_tipi
+
+    if bulut_aktif_mi():
+        resp = requests.patch(
+            _supabase_tablo_url("ilanlar"),
+            params={"id": f"eq.{ilan_id}"},
+            headers=_supabase_headers(),
+            json=guncelleme,
+            timeout=15,
+        )
+        resp.raise_for_status()
+        return
+
+    with closing(_baglan()) as conn:
+        set_sql = ", ".join(f"{k} = ?" for k in guncelleme)
+        conn.execute(
+            f"UPDATE ilanlar SET {set_sql} WHERE id = ?",
+            (*guncelleme.values(), ilan_id),
+        )
+        conn.commit()
+
+
+def ilan_okundu_isaretle(ilan_id, okundu=True):
+    if bulut_aktif_mi():
+        resp = requests.patch(
+            _supabase_tablo_url("ilanlar"),
+            params={"id": f"eq.{ilan_id}"},
+            headers=_supabase_headers(),
+            json={"okundu": bool(okundu)},
+            timeout=15,
+        )
+        resp.raise_for_status()
+        return
+
+    with closing(_baglan()) as conn:
+        conn.execute(
+            "UPDATE ilanlar SET okundu = ? WHERE id = ?",
+            (1 if okundu else 0, ilan_id),
+        )
+        conn.commit()
+
+
+def tumunu_okundu_yap():
+    if bulut_aktif_mi():
+        resp = requests.patch(
+            _supabase_tablo_url("ilanlar"),
+            params={"okundu": "eq.false"},
+            headers=_supabase_headers(),
+            json={"okundu": True},
+            timeout=15,
+        )
+        resp.raise_for_status()
+        return
+
+    with closing(_baglan()) as conn:
+        conn.execute("UPDATE ilanlar SET okundu = 1 WHERE okundu = 0")
+        conn.commit()
+
+
+def sistem_durumu_guncelle(yeni_sayisi, ozet=""):
+    simdi_iso = datetime.now(timezone.utc).isoformat()
+    if bulut_aktif_mi():
+        resp = requests.post(
+            _supabase_tablo_url("sistem_durumu"),
+            params={"on_conflict": "id"},
+            headers=_supabase_headers({"Prefer": "resolution=merge-duplicates"}),
+            json={
+                "id": 1,
+                "son_bulut_tarama": simdi_iso,
+                "son_yeni_sayisi": int(yeni_sayisi),
+                "son_ozet": ozet[:240],
+            },
+            timeout=15,
+        )
+        resp.raise_for_status()
+        return
+
+    with closing(_baglan()) as conn:
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO sistem_durumu (id, son_bulut_tarama, son_yeni_sayisi, son_ozet)
+            VALUES (1, ?, ?, ?)
+            """,
+            (simdi_iso, int(yeni_sayisi), ozet[:240]),
+        )
+        conn.commit()
+
+
+def sistem_durumu_getir():
+    try:
+        if bulut_aktif_mi():
+            resp = requests.get(
+                _supabase_tablo_url("sistem_durumu"),
+                params={"id": "eq.1", "select": "*"},
+                headers=_supabase_headers(),
+                timeout=10,
+            )
+            resp.raise_for_status()
+            satirlar = resp.json()
+            return satirlar[0] if satirlar else None
+
+        with closing(_baglan()) as conn:
+            row = conn.execute("SELECT * FROM sistem_durumu WHERE id = 1").fetchone()
+            return dict(row) if row else None
+    except Exception:
+        return None
+
+
+def zaman_tr_formatla(iso_metin):
+    if not iso_metin:
+        return ""
+    try:
+        dt = datetime.fromisoformat(iso_metin.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        tr_dt = dt.astimezone(TR_SAAT_DILIMI)
+        bugun = datetime.now(TR_SAAT_DILIMI).date()
+        if tr_dt.date() == bugun:
+            return tr_dt.strftime("%H:%M")
+        return tr_dt.strftime("%d.%m %H:%M")
+    except Exception:
+        return ""
+
+
 def ilanlari_kaydet(ilanlar):
     if not ilanlar:
         return 0
 
-    simdi = datetime.now().strftime("%Y-%m-%d %H:%M")
+    simdi = datetime.now(TR_SAAT_DILIMI).strftime("%Y-%m-%d %H:%M")
 
     if bulut_aktif_mi():
-        # Mevcut link ve anahtarları çekip çift ilanları baştan ele
         mevcut_resp = requests.get(
-            _supabase_tablo_url(),
+            _supabase_tablo_url("ilanlar"),
             params={"select": "link,ilan_anahtari", "limit": 5000},
             headers=_supabase_headers(),
             timeout=15,
@@ -251,8 +522,12 @@ def ilanlari_kaydet(ilanlar):
             if link in mevcut_linkler:
                 continue
 
+            aciklama = ilan.get("aciklama", "") or ""
             staj_tipi = ilan.get("staj_tipi") or staj_tipi_tespit(
-                ilan["baslik"], ilan.get("sirket", "")
+                ilan["baslik"], ilan.get("sirket", ""), aciklama
+            )
+            konum = sehirleri_birlestir(
+                ilan.get("konum", "Türkiye / Genel"), ilan["baslik"], aciklama
             )
             anahtar = ilan_anahtari_uret(ilan.get("sirket", ""), ilan["baslik"])
             if anahtar and anahtar in mevcut_anahtarlar:
@@ -263,7 +538,7 @@ def ilanlari_kaydet(ilanlar):
                 "kaynak": ilan["kaynak"],
                 "baslik": ilan["baslik"],
                 "sirket": ilan.get("sirket", ""),
-                "konum": ilan.get("konum", "Türkiye / Genel"),
+                "konum": konum,
                 "tarih": ilan.get("tarih", ""),
                 "durum": "yeni",
                 "eklenme_tarihi": simdi,
@@ -271,6 +546,8 @@ def ilanlari_kaydet(ilanlar):
                 "ilan_anahtari": anahtar,
                 "not_metni": "",
                 "basvuru_tarihi": "",
+                "aciklama": aciklama,
+                "okundu": False,
             })
             mevcut_linkler.add(link)
             if anahtar:
@@ -280,7 +557,7 @@ def ilanlari_kaydet(ilanlar):
             return 0
 
         kayit_resp = requests.post(
-            _supabase_tablo_url(),
+            _supabase_tablo_url("ilanlar"),
             params={"on_conflict": "link"},
             headers=_supabase_headers(
                 {"Prefer": "resolution=ignore-duplicates,return=representation"}
@@ -291,7 +568,6 @@ def ilanlari_kaydet(ilanlar):
         kayit_resp.raise_for_status()
         return len(kayit_resp.json())
 
-    # Yerel SQLite yedek akışı
     yeni_sayisi = 0
     with closing(_baglan()) as conn:
         cursor = conn.cursor()
@@ -303,8 +579,12 @@ def ilanlari_kaydet(ilanlar):
         }
 
         for ilan in ilanlar:
+            aciklama = ilan.get("aciklama", "") or ""
             staj_tipi = ilan.get("staj_tipi") or staj_tipi_tespit(
-                ilan["baslik"], ilan.get("sirket", "")
+                ilan["baslik"], ilan.get("sirket", ""), aciklama
+            )
+            konum = sehirleri_birlestir(
+                ilan.get("konum", "Türkiye / Genel"), ilan["baslik"], aciklama
             )
             anahtar = ilan_anahtari_uret(ilan.get("sirket", ""), ilan["baslik"])
             if anahtar and anahtar in mevcut_anahtarlar:
@@ -313,12 +593,12 @@ def ilanlari_kaydet(ilanlar):
             cursor.execute(
                 """
                 INSERT OR IGNORE INTO ilanlar
-                (link, kaynak, baslik, sirket, konum, tarih, durum, eklenme_tarihi, staj_tipi, ilan_anahtari)
-                VALUES (?, ?, ?, ?, ?, ?, 'yeni', ?, ?, ?)
+                (link, kaynak, baslik, sirket, konum, tarih, durum, eklenme_tarihi, staj_tipi, ilan_anahtari, aciklama, okundu)
+                VALUES (?, ?, ?, ?, ?, ?, 'yeni', ?, ?, ?, ?, 0)
                 """,
                 (
                     ilan["link"], ilan["kaynak"], ilan["baslik"], ilan["sirket"],
-                    ilan["konum"], ilan["tarih"], simdi, staj_tipi, anahtar,
+                    konum, ilan["tarih"], simdi, staj_tipi, anahtar, aciklama,
                 ),
             )
             if cursor.rowcount > 0:
@@ -332,14 +612,14 @@ def ilanlari_kaydet(ilanlar):
 
 
 def ilan_durum_guncelle(ilan_id, yeni_durum):
-    bugun = datetime.now().strftime("%d.%m.%Y") if yeni_durum == "basvuruldu" else ""
+    bugun = datetime.now(TR_SAAT_DILIMI).strftime("%d.%m.%Y") if yeni_durum == "basvuruldu" else ""
 
     if bulut_aktif_mi():
         resp = requests.patch(
-            _supabase_tablo_url(),
+            _supabase_tablo_url("ilanlar"),
             params={"id": f"eq.{ilan_id}"},
             headers=_supabase_headers(),
-            json={"durum": yeni_durum, "basvuru_tarihi": bugun},
+            json={"durum": yeni_durum, "basvuru_tarihi": bugun, "okundu": True},
             timeout=15,
         )
         resp.raise_for_status()
@@ -347,7 +627,7 @@ def ilan_durum_guncelle(ilan_id, yeni_durum):
 
     with closing(_baglan()) as conn:
         conn.execute(
-            "UPDATE ilanlar SET durum = ?, basvuru_tarihi = ? WHERE id = ?",
+            "UPDATE ilanlar SET durum = ?, basvuru_tarihi = ?, okundu = 1 WHERE id = ?",
             (yeni_durum, bugun, ilan_id),
         )
         conn.commit()
@@ -358,7 +638,7 @@ def ilan_not_guncelle(ilan_id, not_metni):
 
     if bulut_aktif_mi():
         resp = requests.patch(
-            _supabase_tablo_url(),
+            _supabase_tablo_url("ilanlar"),
             params={"id": f"eq.{ilan_id}"},
             headers=_supabase_headers(),
             json={"not_metni": temiz_not},
@@ -379,7 +659,7 @@ def veritabanini_temizle():
     """Favori, başvurulan ve gizlenen ilanları koruyarak diğer kayıtları temizler."""
     if bulut_aktif_mi():
         resp = requests.delete(
-            _supabase_tablo_url(),
+            _supabase_tablo_url("ilanlar"),
             params={"durum": "not.in.(favori,basvuruldu,gizli)"},
             headers=_supabase_headers(),
             timeout=15,
@@ -394,7 +674,34 @@ def veritabanini_temizle():
         conn.commit()
 
 
-def ilanlari_getir(
+def tum_ham_ilanlari_getir():
+    if bulut_aktif_mi():
+        resp = requests.get(
+            _supabase_tablo_url("ilanlar"),
+            params={"select": "*", "order": "id.desc", "limit": 1500},
+            headers=_supabase_headers(),
+            timeout=15,
+        )
+        resp.raise_for_status()
+        satirlar = resp.json()
+    else:
+        with closing(_baglan()) as conn:
+            satirlar = [
+                dict(r)
+                for r in conn.execute("SELECT * FROM ilanlar ORDER BY id DESC").fetchall()
+            ]
+
+    for ilan in satirlar:
+        ilan["okundu"] = bool(ilan.get("okundu", True))
+        ilan["aciklama"] = ilan.get("aciklama") or ""
+        ilan["staj_tipi"] = ilan.get("staj_tipi") or staj_tipi_tespit(
+            ilan["baslik"], ilan.get("sirket", ""), ilan["aciklama"]
+        )
+    return satirlar
+
+
+def ilanlari_filtrele(
+    ham_ilanlar,
     sehir="Tüm Türkiye",
     filtre_metni="",
     sekme="Tümü",
@@ -404,51 +711,24 @@ def ilanlari_getir(
     if izinli_tipler is not None and len(izinli_tipler) == 0 and sekme == "Tümü":
         return []
 
-    if bulut_aktif_mi():
-        params = {"select": "*", "order": "id.desc", "limit": 1000}
-        if sekme == "Favoriler":
-            params["durum"] = "eq.favori"
-        elif sekme == "Başvurulanlar":
-            params["durum"] = "eq.basvuruldu"
-        elif sekme == "Gizlenenler":
-            params["durum"] = "eq.gizli"
-        else:
-            params["durum"] = "neq.gizli"
-
-        resp = requests.get(
-            _supabase_tablo_url(),
-            params=params,
-            headers=_supabase_headers(),
-            timeout=15,
-        )
-        resp.raise_for_status()
-        satirlar = resp.json()
-    else:
-        with closing(_baglan()) as conn:
-            if sekme == "Favoriler":
-                satirlar = conn.execute(
-                    "SELECT * FROM ilanlar WHERE durum = 'favori' ORDER BY id DESC"
-                ).fetchall()
-            elif sekme == "Başvurulanlar":
-                satirlar = conn.execute(
-                    "SELECT * FROM ilanlar WHERE durum = 'basvuruldu' ORDER BY id DESC"
-                ).fetchall()
-            elif sekme == "Gizlenenler":
-                satirlar = conn.execute(
-                    "SELECT * FROM ilanlar WHERE durum = 'gizli' ORDER BY id DESC"
-                ).fetchall()
-            else:
-                satirlar = conn.execute(
-                    "SELECT * FROM ilanlar WHERE durum != 'gizli' ORDER BY id DESC"
-                ).fetchall()
-
     sonuclar = []
     hedef_sehir = tr_kucult(sehir)
     aranan = tr_kucult(filtre_metni.strip())
 
-    for satir in satirlar:
-        ilan = dict(satir)
-        tip = ilan.get("staj_tipi") or staj_tipi_tespit(ilan["baslik"], ilan["sirket"])
+    for ilan in ham_ilanlar:
+        durum = ilan.get("durum", "yeni")
+        if sekme == "Favoriler" and durum != "favori":
+            continue
+        elif sekme == "Başvurulanlar" and durum != "basvuruldu":
+            continue
+        elif sekme == "Gizlenenler" and durum != "gizli":
+            continue
+        elif sekme == "Tümü" and durum == "gizli":
+            continue
+
+        tip = ilan.get("staj_tipi") or staj_tipi_tespit(
+            ilan["baslik"], ilan.get("sirket", ""), ilan.get("aciklama", "")
+        )
         ilan["staj_tipi"] = tip
 
         if kaynak != "Tüm Kaynaklar" and ilan["kaynak"] != kaynak:
@@ -459,7 +739,8 @@ def ilanlari_getir(
 
         if aranan:
             birlesik = tr_kucult(
-                f"{ilan['baslik']} {ilan['sirket']} {ilan['konum']} {ilan.get('not_metni', '')}"
+                f"{ilan['baslik']} {ilan['sirket']} {ilan['konum']} "
+                f"{ilan.get('not_metni', '')} {ilan.get('aciklama', '')}"
             )
             if aranan not in birlesik:
                 continue
@@ -486,5 +767,23 @@ def ilanlari_getir(
             sonuclar.append(ilan)
 
     oncelik = {"yaz": 0, "kisa_donem": 1, "belirsiz": 2, "uzun_donem": 3}
-    sonuclar.sort(key=lambda x: (oncelik.get(x["staj_tipi"], 2), -x["id"]))
+    # Okunmamış (yeni) ilanlar her zaman en üstte görünür
+    sonuclar.sort(
+        key=lambda x: (
+            0 if not x.get("okundu", True) else 1,
+            oncelik.get(x["staj_tipi"], 2),
+            -x["id"],
+        )
+    )
     return sonuclar
+
+
+def ilanlari_getir(
+    sehir="Tüm Türkiye",
+    filtre_metni="",
+    sekme="Tümü",
+    kaynak="Tüm Kaynaklar",
+    izinli_tipler=None,
+):
+    ham = tum_ham_ilanlari_getir()
+    return ilanlari_filtrele(ham, sehir, filtre_metni, sekme, kaynak, izinli_tipler)
