@@ -1,0 +1,1001 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover" />
+  <meta name="theme-color" content="#0f172a" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <title>Staj Takip Asistanı</title>
+  <link rel="manifest" href="./manifest.json" />
+  <link rel="icon" href="./icon-192.png" />
+  <link rel="apple-touch-icon" href="./icon-192.png" />
+  <script src="./vapid.js"></script>
+  <style>
+    :root {
+      --bg: #0b1120;
+      --surface: #151e31;
+      --surface-2: #1e293b;
+      --border: #263248;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --accent: #3b82f6;
+      --unread-bg: #172540;
+      --unread-border: #f59e0b;
+    }
+    * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      padding-bottom: 40px;
+    }
+    header {
+      position: sticky;
+      top: 0;
+      z-index: 20;
+      background: rgba(11, 17, 32, 0.94);
+      backdrop-filter: blur(10px);
+      border-bottom: 1px solid var(--border);
+      padding: 12px 14px 10px;
+    }
+    .top-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      min-width: 0;
+    }
+    .brand img {
+      width: 28px;
+      height: 28px;
+      border-radius: 7px;
+      flex-shrink: 0;
+    }
+    .brand h1 {
+      margin: 0;
+      font-size: 17px;
+      font-weight: 700;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .icon-actions {
+      display: flex;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+    .btn {
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: var(--text);
+      border-radius: 9px;
+      padding: 8px 11px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 5px;
+      text-decoration: none;
+    }
+    .btn:active { transform: scale(0.97); }
+    .btn-primary { background: #2563eb; border-color: #2563eb; }
+    .btn-success { background: #15803d; border-color: #15803d; }
+    .btn-warn { background: #b45309; border-color: #b45309; }
+    .btn-danger { background: #7f1d1d; border-color: #7f1d1d; }
+    .btn-sm { padding: 6px 10px; font-size: 12px; border-radius: 8px; }
+    .cloud-bar {
+      margin-top: 8px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 12px;
+      color: #4ade80;
+    }
+    .cloud-bar.has-unread { color: #fbbf24; }
+    .controls {
+      padding: 10px 14px 4px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    input[type="text"], input[type="url"], input[type="password"], select, textarea {
+      width: 100%;
+      background: var(--surface);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 12px;
+      font-size: 14px;
+      font-family: inherit;
+      outline: none;
+    }
+    input:focus, select:focus, textarea:focus { border-color: var(--accent); }
+    .filter-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+    }
+    .tabs {
+      display: flex;
+      gap: 6px;
+      overflow-x: auto;
+      padding: 6px 14px 4px;
+      scrollbar-width: none;
+    }
+    .tabs::-webkit-scrollbar { display: none; }
+    .tab {
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--muted);
+      border-radius: 999px;
+      padding: 7px 13px;
+      font-size: 13px;
+      font-weight: 600;
+      white-space: nowrap;
+      cursor: pointer;
+    }
+    .tab.active {
+      background: #2563eb;
+      border-color: #2563eb;
+      color: #fff;
+    }
+    .status-line {
+      padding: 6px 14px 8px;
+      font-size: 12px;
+      color: var(--muted);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+    }
+    .list {
+      padding: 0 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 13px;
+      overflow: hidden;
+      transition: border-color 0.2s, background 0.2s;
+    }
+    .card.unread {
+      background: var(--unread-bg);
+      border: 1.5px solid var(--unread-border);
+    }
+    .card-head {
+      padding: 13px 13px 10px;
+      cursor: pointer;
+    }
+    .badges {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 5px;
+      margin-bottom: 7px;
+      align-items: center;
+    }
+    .badge {
+      font-size: 11px;
+      font-weight: 700;
+      padding: 2px 7px;
+      border-radius: 6px;
+      color: #fff;
+    }
+    .b-new { background: #d97706; }
+    .b-youthall { background: #6b46c1; }
+    .b-toptalent { background: #c05621; }
+    .b-linkedin { background: #1f6aa5; }
+    .b-yaz { background: #0f766e; }
+    .b-kisa { background: #2b6cb0; }
+    .b-uzun { background: #475569; }
+    .b-belirsiz { background: #52525b; }
+    .b-fav { background: #b8860b; }
+    .b-basvuru { background: #15803d; }
+    .card-title-row {
+      display: flex;
+      align-items: flex-start;
+      gap: 6px;
+    }
+    .chevron {
+      color: var(--muted);
+      font-size: 14px;
+      line-height: 1.35;
+      flex-shrink: 0;
+    }
+    .card-title {
+      font-size: 15px;
+      font-weight: 700;
+      line-height: 1.35;
+    }
+    .card-sub {
+      margin-top: 6px;
+      font-size: 13px;
+      color: var(--muted);
+      padding-left: 16px;
+    }
+    .card-note {
+      margin-top: 6px;
+      padding: 6px 9px;
+      margin-left: 16px;
+      background: rgba(245, 158, 11, 0.12);
+      border-left: 3px solid #f59e0b;
+      border-radius: 6px;
+      font-size: 12.5px;
+      color: #fcd34d;
+    }
+    .card-detail {
+      display: none;
+      padding: 0 13px 12px;
+    }
+    .card.open .card-detail { display: block; }
+    .info-box {
+      background: #0f172a;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 11px;
+      margin-bottom: 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      font-size: 12.5px;
+    }
+    .info-city { color: #93c5fd; font-weight: 600; }
+    .info-date { color: #fcd34d; font-weight: 600; }
+    .info-meta { color: var(--muted); font-size: 11.5px; }
+    .desc-heading {
+      font-size: 12px;
+      font-weight: 700;
+      color: #cbd5e1;
+      margin-bottom: 6px;
+      text-transform: uppercase;
+      letter-spacing: 0.4px;
+    }
+    .desc-body {
+      font-size: 13.5px;
+      line-height: 1.55;
+      color: #e2e8f0;
+      white-space: pre-wrap;
+      word-break: break-word;
+      max-height: 360px;
+      overflow-y: auto;
+      padding-right: 4px;
+    }
+    .card-actions {
+      display: flex;
+      gap: 6px;
+      padding: 9px 13px 12px;
+      border-top: 1px solid rgba(255, 255, 255, 0.06);
+      flex-wrap: wrap;
+    }
+    .card-actions .grow { flex: 1; }
+    .empty {
+      text-align: center;
+      color: var(--muted);
+      padding: 46px 20px;
+      font-size: 14px;
+      line-height: 1.6;
+    }
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(2, 6, 23, 0.78);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      z-index: 50;
+      padding: 16px;
+    }
+    .modal-backdrop.open { display: flex; }
+    .modal {
+      width: 100%;
+      max-width: 440px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 15px;
+      padding: 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .modal h2 { margin: 0; font-size: 17px; }
+    .field label {
+      display: block;
+      font-size: 12.5px;
+      color: var(--muted);
+      margin-bottom: 5px;
+      font-weight: 600;
+    }
+    .hint {
+      font-size: 12px;
+      color: var(--muted);
+      line-height: 1.45;
+      background: #0f172a;
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 9px 10px;
+    }
+    .modal-actions {
+      display: flex;
+      justify-content: flex-end;
+      gap: 8px;
+      margin-top: 4px;
+    }
+    .toast {
+      position: fixed;
+      bottom: 18px;
+      left: 50%;
+      transform: translateX(-50%);
+      background: #1e293b;
+      border: 1px solid #475569;
+      color: #fff;
+      padding: 10px 16px;
+      border-radius: 10px;
+      font-size: 13px;
+      font-weight: 600;
+      z-index: 80;
+      display: none;
+      max-width: 90%;
+      text-align: center;
+      box-shadow: 0 8px 24px rgba(0,0,0,0.45);
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="top-row">
+      <div class="brand">
+        <img src="./icon-192.png" alt="İkon" />
+        <h1>Staj Takip</h1>
+      </div>
+      <div class="icon-actions">
+        <button id="pushBtn" class="btn btn-sm" title="Telefon bildirimleri">🔔 Bildirim</button>
+        <button id="refreshBtn" class="btn btn-sm btn-primary" title="Buluttan yenile">↻</button>
+        <button id="settingsBtn" class="btn btn-sm" title="Ayarlar">⚙</button>
+      </div>
+    </div>
+    <div id="cloudBar" class="cloud-bar">
+      <span id="cloudText">☁ Buluta bağlanıyor...</span>
+      <button id="markAllBtn" class="btn btn-sm btn-warn" style="display:none; padding:4px 8px; font-size:11px;">✓ Tümünü Oku</button>
+    </div>
+  </header>
+
+  <section class="controls">
+    <input id="searchInput" type="text" placeholder="Şirket, pozisyon, açıklama veya not ara..." />
+    <div class="filter-grid">
+      <select id="citySelect">
+        <option value="Tüm Türkiye">Tüm Türkiye</option>
+        <option value="İzmir">İzmir</option>
+        <option value="Manisa">Manisa</option>
+        <option value="Denizli">Denizli</option>
+        <option value="İstanbul">İstanbul</option>
+        <option value="Ankara">Ankara</option>
+        <option value="Genel / Belirsiz">Genel / Belirsiz</option>
+      </select>
+      <select id="periodSelect">
+        <option value="Uzun Dönem Hariç">Uzun Dönem Hariç</option>
+        <option value="Yaz & Kısa Dönem">Yaz & Kısa Dönem</option>
+        <option value="Sadece Yaz Dönemi">Sadece Yaz Dönemi</option>
+        <option value="Sadece Kısa Dönem">Sadece Kısa Dönem</option>
+        <option value="Tüm Dönemler">Tüm Dönemler</option>
+      </select>
+    </div>
+    <select id="sourceSelect">
+      <option value="Tüm Kaynaklar">Tüm Kaynaklar</option>
+      <option value="Youthall">Youthall</option>
+      <option value="Toptalent">Toptalent</option>
+      <option value="LinkedIn">LinkedIn</option>
+    </select>
+  </section>
+
+  <nav class="tabs" id="tabsBar">
+    <button class="tab active" data-tab="Tümü">Tümü</button>
+    <button class="tab" data-tab="Favoriler">★ Favoriler</button>
+    <button class="tab" data-tab="Başvurulanlar">✓ Başvurulanlar</button>
+    <button class="tab" data-tab="Gizlenenler">Gizlenenler</button>
+  </nav>
+
+  <div class="status-line">
+    <span id="countText">Yükleniyor...</span>
+    <span>Detay için karta dokun</span>
+  </div>
+
+  <main id="list" class="list"></main>
+
+  <!-- Ayarlar Modal -->
+  <div id="settingsModal" class="modal-backdrop">
+    <div class="modal">
+      <h2>Bulut Bağlantısı & Ayarlar</h2>
+      <div class="hint">
+        Anahtarların yalnızca bu telefonun hafızasında saklanır. Tarayıcı güvenliği için Supabase → <b>Settings → API Keys</b> kısmındaki <b>Publishable</b> (veya <b>anon public</b>) anahtarını kullan.
+      </div>
+      <div class="field">
+        <label for="cfgUrl">Supabase Project URL</label>
+        <input id="cfgUrl" type="url" placeholder="https://xxxx.supabase.co" />
+      </div>
+      <div class="field">
+        <label for="cfgKey">Supabase Publishable / Anon Key</label>
+        <input id="cfgKey" type="password" placeholder="sb_publishable_... veya eyJ..." />
+      </div>
+      <div id="pushStatusText" class="hint" style="display:none;"></div>
+      <div class="modal-actions">
+        <button id="closeSettingsBtn" class="btn">Kapat</button>
+        <button id="saveSettingsBtn" class="btn btn-primary">Kaydet ve Bağlan</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Not Modal -->
+  <div id="noteModal" class="modal-backdrop">
+    <div class="modal">
+      <h2 id="noteModalTitle">İlan Notu</h2>
+      <textarea id="noteInput" rows="5" placeholder="Mülakat tarihi, referans, dikkat edilecek notlar..."></textarea>
+      <div class="modal-actions">
+        <button id="deleteNoteBtn" class="btn btn-danger">Sil</button>
+        <button id="closeNoteBtn" class="btn">İptal</button>
+        <button id="saveNoteBtn" class="btn btn-primary">Kaydet</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast"></div>
+
+  <script>
+    const STORAGE_CFG = "staj_takip_cfg_v1";
+    const STORAGE_FILTERS = "staj_takip_filters_v1";
+
+    const DONEM_MODLARI = {
+      "Yaz & Kısa Dönem": new Set(["yaz", "kisa_donem"]),
+      "Uzun Dönem Hariç": new Set(["yaz", "kisa_donem", "belirsiz"]),
+      "Sadece Yaz Dönemi": new Set(["yaz"]),
+      "Sadece Kısa Dönem": new Set(["kisa_donem"]),
+      "Tüm Dönemler": new Set(["yaz", "kisa_donem", "belirsiz", "uzun_donem"]),
+    };
+
+    const TIP_META = {
+      yaz: ["Yaz Dönemi", "b-yaz"],
+      kisa_donem: ["Kısa Dönem", "b-kisa"],
+      uzun_donem: ["Uzun Dönem", "b-uzun"],
+      belirsiz: ["Dönem Belirsiz", "b-belirsiz"],
+    };
+
+    const ILCE_IL = {
+      gebze: "kocaeli", dilovasi: "kocaeli", izmit: "kocaeli", cayirova: "kocaeli",
+      corlu: "tekirdag", cerkezkoy: "tekirdag",
+      tuzla: "istanbul", pendik: "istanbul", umraniye: "istanbul", maslak: "istanbul",
+      levent: "istanbul", besiktas: "istanbul", kadikoy: "istanbul", atasehir: "istanbul",
+      basaksehir: "istanbul", esenyurt: "istanbul", sariyer: "istanbul", sisli: "istanbul",
+      bornova: "izmir", aliaga: "izmir", kemalpasa: "izmir", torbali: "izmir",
+      cigli: "izmir", buca: "izmir", konak: "izmir", bayrakli: "izmir", gaziemir: "izmir",
+      turgutlu: "manisa", akhisar: "manisa", salihli: "manisa", yunusemre: "manisa",
+      pamukkale: "denizli", merkezefendi: "denizli", honaz: "denizli",
+      cankaya: "ankara", ostim: "ankara", sincan: "ankara", yenimahalle: "ankara",
+      nilufer: "bursa", inegol: "bursa", osmangazi: "bursa",
+    };
+
+    const GENEL_KONUMLAR = new Set([
+      "turkiye", "turkey", "genel", "tum", "belirtilmemis",
+      "uzaktan", "remote", "hibrit", "hybrid", "online", "coklu", "sehir",
+    ]);
+
+    let cfg = loadJson(STORAGE_CFG, { url: "", key: "" });
+    let filters = loadJson(STORAGE_FILTERS, {
+      sehir: "Tüm Türkiye",
+      donem: "Uzun Dönem Hariç",
+      kaynak: "Tüm Kaynaklar",
+      sekme: "Tümü",
+    });
+
+    let hamIlanlar = [];
+    let sistemDurumu = null;
+    let acikKartlar = new Set();
+    let aktifNotId = null;
+
+    const $ = (id) => document.getElementById(id);
+
+    function loadJson(key, fallback) {
+      try {
+        const raw = localStorage.getItem(key);
+        return raw ? { ...fallback, ...JSON.parse(raw) } : fallback;
+      } catch {
+        return fallback;
+      }
+    }
+
+    function saveFilters() {
+      localStorage.setItem(STORAGE_FILTERS, JSON.stringify(filters));
+    }
+
+    function showToast(msg) {
+      const el = $("toast");
+      el.textContent = msg;
+      el.style.display = "block";
+      clearTimeout(el._t);
+      el._t = setTimeout(() => { el.style.display = "none"; }, 3200);
+    }
+
+    function esc(s) {
+      return String(s || "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
+    }
+
+    function trKucult(s) {
+      if (!s) return "";
+      return String(s)
+        .replace(/İ/g, "i").replace(/I/g, "i").replace(/ı/g, "i")
+        .toLowerCase()
+        .replace(/ş/g, "s").replace(/ğ/g, "g").replace(/ü/g, "u")
+        .replace(/ö/g, "o").replace(/ç/g, "c").replace(/\u0307/g, "");
+    }
+
+    function htmlTemizle(ham) {
+      if (!ham) return "";
+      let t = String(ham);
+      if (/<[a-z][\s\S]*?>|&(?:amp|lt|gt|nbsp|quot);/i.test(t)) {
+        const d = document.createElement("div");
+        d.innerHTML = t;
+        t = d.textContent || d.innerText || t;
+        if (/<[a-z][\s\S]*?>/i.test(t)) {
+          const d2 = document.createElement("div");
+          d2.innerHTML = t.replace(/<br\s*\/?>/gi, "\n").replace(/<\/?(p|div|li|ul|ol|h\d)[^>]*>/gi, "\n");
+          t = d2.textContent || d2.innerText || t;
+        }
+      }
+      return t.replace(/\n{3,}/g, "\n\n").trim();
+    }
+
+    function tarihVeSureCikar(aciklama, baslik) {
+      const metin = htmlTemizle(aciklama || "");
+      let tarih = "";
+      const etiket = metin.match(/(?:internship\s+dates?|program\s+dates?|staj\s+tarih(?:i|leri)?|program\s+tarih(?:i|leri)?|dönem\s+tarih(?:i|leri)?|start\s+date|başlangıç\s+tarihi)\s*[:：\-]\s*([^\n]{4,75})/i);
+      if (etiket) {
+        tarih = etiket[1].split(/\s{2,}|\s*[|•]\s*/)[0].replace(/[ .,-;]+$/, "").trim();
+      }
+      if (!tarih) {
+        const aylar = "(?:ocak|şubat|subat|mart|nisan|mayıs|mayis|haziran|temmuz|ağustos|agustos|eylül|eylul|ekim|kasım|kasim|aralık|aralik|january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec)";
+        const desenler = [
+          new RegExp(`\\b\\d{1,2}(?:st|nd|rd|th)?\\s+${aylar}(?:\\s*,?\\s*20\\d{2})?\\s*(?:-|–|—|to|ile)\\s*\\d{1,2}(?:st|nd|rd|th)?\\s+${aylar}(?:\\s*,?\\s*20\\d{2})?\\b`, "i"),
+          new RegExp(`\\b${aylar}\\s+\\d{1,2}(?:st|nd|rd|th)?(?:\\s*,?\\s*20\\d{2})?\\s*(?:-|–|—|to|ile)\\s*${aylar}\\s+\\d{1,2}(?:st|nd|rd|th)?(?:\\s*,?\\s*20\\d{2})?\\b`, "i"),
+          /\b\d{1,2}[./]\d{1,2}[./]20\d{2}\s*(?:-|–|—)\s*\d{1,2}[./]\d{1,2}[./]20\d{2}\b/,
+          /\b(?:haziran|temmuz|ağustos|agustos|eylül|eylul|june|july|august|september)\s*(?:-|–|—|\/|to|ile)\s*(?:haziran|temmuz|ağustos|agustos|eylül|eylul|june|july|august|september)(?:\s*20\d{2})?\b/i,
+        ];
+        for (const r of desenler) {
+          const m = metin.match(r);
+          if (m) { tarih = m[0].replace(/\s+/g, " ").trim(); break; }
+        }
+      }
+      const sureM = metin.match(/\b(\d{1,2}(?:\s*(?:-|–)\s*\d{1,2})?\s*(?:-|–)?\s*(?:hafta(?:lık|lik)?|weeks?|iş\s*günü|is\s*gunu|ay(?:lık|lik)?|months?))\b/i);
+      const sure = sureM ? sureM[1].replace(/\s+/g, " ").trim() : "";
+      const parcalar = [];
+      if (tarih) parcalar.push(tarih);
+      if (sure && !tarih.toLowerCase().includes(sure.toLowerCase())) parcalar.push(sure);
+      if (parcalar.length) return parcalar.join("  •  ");
+      const yilM = `${baslik} ${metin.slice(0, 400)}`.match(/\b(202\d)\b/);
+      if (yilM && /(yaz|summer)/.test(trKucult(baslik))) return `Yaz ${yilM[1]} (kesin gün belirtilmemiş)`;
+      return "İlanda tarih aralığı belirtilmemiş";
+    }
+
+    function sbHeaders(extra = {}) {
+      const h = {
+        apikey: cfg.key,
+        "Content-Type": "application/json",
+        ...extra,
+      };
+      if (cfg.key.startsWith("eyJ")) {
+        h["Authorization"] = `Bearer ${cfg.key}`;
+      }
+      return h;
+    }
+
+    async function sbFetch(path, options = {}) {
+      if (!cfg.url || !cfg.key) throw new Error("Supabase ayarları girilmemiş.");
+      const base = cfg.url.replace(/\/+$/, "");
+      const res = await fetch(`${base}/rest/v1/${path}`, {
+        ...options,
+        headers: sbHeaders(options.headers || {}),
+      });
+      if (!res.ok) {
+        const txt = await res.text();
+        if (txt.includes("Forbidden use of secret API key")) {
+          throw new Error("Tarayıcıda Secret key yerine Supabase → Settings → API Keys içindeki Publishable (veya anon public) anahtarını kullanmalısın.");
+        }
+        throw new Error(`Supabase (${res.status}): ${txt.slice(0, 120)}`);
+      }
+      const ct = res.headers.get("content-type") || "";
+      return ct.includes("application/json") ? res.json() : null;
+    }
+
+    function formatTrTime(iso) {
+      if (!iso) return "";
+      try {
+        const d = new Date(iso);
+        const now = new Date();
+        const sameDay = d.toDateString() === now.toDateString();
+        return d.toLocaleString("tr-TR", sameDay
+          ? { hour: "2-digit", minute: "2-digit" }
+          : { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
+      } catch {
+        return "";
+      }
+    }
+
+    async function verileriYukle(sessiz = false) {
+      if (!cfg.url || !cfg.key) {
+        openSettings();
+        return;
+      }
+      if (!sessiz) {
+        $("refreshBtn").textContent = "...";
+        $("refreshBtn").disabled = true;
+      }
+      try {
+        const [ilanlar, durum] = await Promise.all([
+          sbFetch("ilanlar?select=*&order=id.desc&limit=1500"),
+          sbFetch("sistem_durumu?id=eq.1&select=*").catch(() => []),
+        ]);
+        hamIlanlar = (ilanlar || []).map((i) => ({
+          ...i,
+          okundu: i.okundu !== false,
+          aciklama: htmlTemizle(i.aciklama || ""),
+        }));
+        sistemDurumu = Array.isArray(durum) && durum.length ? durum[0] : null;
+        renderAll();
+      } catch (err) {
+        $("cloudText").textContent = "Bağlantı hatası";
+        $("list").innerHTML = `<div class="empty">${esc(err.message)}<br><br><button class="btn btn-primary" onclick="openSettings()">Ayarları Aç</button></div>`;
+      } finally {
+        $("refreshBtn").textContent = "↻";
+        $("refreshBtn").disabled = false;
+      }
+    }
+
+    function konumUygunMu(ilan, hedefSehir) {
+      if (hedefSehir === "Tüm Türkiye") return true;
+      const konumKel = new Set(trKucult(ilan.konum).match(/[a-z]+/g) || []);
+      const baslikKel = new Set(trKucult(ilan.baslik).match(/[a-z]+/g) || []);
+      const tum = new Set([...konumKel, ...baslikKel]);
+
+      if (hedefSehir === "Genel / Belirsiz") {
+        const sadeceGenel = konumKel.size === 0 || [...konumKel].every((k) => GENEL_KONUMLAR.has(k));
+        return sadeceGenel;
+      }
+      const hedefNorm = trKucult(hedefSehir);
+      if (tum.has(hedefNorm)) return true;
+      for (const [ilce, il] of Object.entries(ILCE_IL)) {
+        if (il === hedefNorm && tum.has(ilce)) return true;
+      }
+      return false;
+    }
+
+    function filtreliIlanlar() {
+      const aranan = trKucult($("searchInput").value.trim());
+      const izinliTipler = DONEM_MODLARI[filters.donem];
+      const oncelik = { yaz: 0, kisa_donem: 1, belirsiz: 2, uzun_donem: 3 };
+
+      return hamIlanlar
+        .filter((i) => {
+          const d = i.durum || "yeni";
+          if (filters.sekme === "Favoriler" && d !== "favori") return false;
+          if (filters.sekme === "Başvurulanlar" && d !== "basvuruldu") return false;
+          if (filters.sekme === "Gizlenenler" && d !== "gizli") return false;
+          if (filters.sekme === "Tümü" && d === "gizli") return false;
+          if (filters.kaynak !== "Tüm Kaynaklar" && i.kaynak !== filters.kaynak) return false;
+          if (filters.sekme === "Tümü" && izinliTipler && !izinliTipler.has(i.staj_tipi || "belirsiz")) return false;
+          if (!konumUygunMu(i, filters.sehir)) return false;
+          if (aranan) {
+            const birlesik = trKucult(`${i.baslik} ${i.sirket} ${i.konum} ${i.not_metni || ""} ${i.aciklama || ""}`);
+            if (!birlesik.includes(aranan)) return false;
+          }
+          return true;
+        })
+        .sort((a, b) => {
+          const oa = a.okundu ? 1 : 0;
+          const ob = b.okundu ? 1 : 0;
+          if (oa !== ob) return oa - ob;
+          const ta = oncelik[a.staj_tipi] ?? 2;
+          const tb = oncelik[b.staj_tipi] ?? 2;
+          if (ta !== tb) return ta - tb;
+          return b.id - a.id;
+        });
+    }
+
+    function renderCloudBar() {
+      const okunmamis = hamIlanlar.filter((i) => i.durum !== "gizli" && !i.okundu).length;
+      const parcalar = [];
+      if (sistemDurumu && sistemDurumu.son_bulut_tarama) {
+        parcalar.push(`☁ Bulut: ${formatTrTime(sistemDurumu.son_bulut_tarama)} (+${sistemDurumu.son_yeni_sayisi || 0} yeni)`);
+      } else {
+        parcalar.push("☁ Bulut bağlı");
+      }
+      if (okunmamis > 0) parcalar.push(`${okunmamis} okunmamış`);
+      $("cloudText").textContent = parcalar.join(" • ");
+      $("cloudBar").classList.toggle("has-unread", okunmamis > 0);
+      $("markAllBtn").style.display = okunmamis > 0 ? "inline-flex" : "none";
+    }
+
+    function renderAll() {
+      renderCloudBar();
+      const liste = filtreliIlanlar();
+      $("countText").textContent = `${filters.sehir} • ${liste.length} ilan`;
+
+      if (!liste.length) {
+        $("list").innerHTML = `<div class="empty">Bu filtrede kayıtlı ilan görünmüyor.<br>Farklı bir şehir veya "Uzun Dönem Hariç" filtresini deneyebilirsin.</div>`;
+        return;
+      }
+
+      $("list").innerHTML = liste.map((ilan) => {
+        const unread = !ilan.okundu;
+        const open = acikKartlar.has(ilan.id);
+        const kaynakCls = ilan.kaynak === "Youthall" ? "b-youthall" : ilan.kaynak === "Toptalent" ? "b-toptalent" : "b-linkedin";
+        const [tipYazi, tipCls] = TIP_META[ilan.staj_tipi] || TIP_META.belirsiz;
+        const tarihBilgi = tarihVeSureCikar(ilan.aciklama, ilan.baslik);
+        const safeLink = /^https?:\/\//i.test(ilan.link || "") ? ilan.link : "#";
+
+        const badges = [
+          unread ? `<span class="badge b-new">YENİ</span>` : "",
+          `<span class="badge ${kaynakCls}">${esc(ilan.kaynak)}</span>`,
+          `<span class="badge ${tipCls}">${esc(tipYazi)}</span>`,
+          ilan.durum === "favori" ? `<span class="badge b-fav">★ Favori</span>` : "",
+          ilan.durum === "basvuruldu" ? `<span class="badge b-basvuru">✓ Başvuruldu${ilan.basvuru_tarihi ? ` (${esc(ilan.basvuru_tarihi)})` : ""}</span>` : "",
+        ].filter(Boolean).join("");
+
+        const altBilgi = [ilan.sirket, ilan.konum, ilan.tarih].filter(Boolean).map(esc).join(" • ");
+        const aciklamaMetni = ilan.aciklama
+          ? esc(ilan.aciklama.slice(0, 3200)) + (ilan.aciklama.length > 3200 ? "\n\n... (devamı için İlana Git)" : "")
+          : "Bu ilanın açıklaması bir sonraki bulut taramasında eklenecek. Detay için İlana Git butonunu kullanabilirsin.";
+
+        return `
+          <article class="card ${unread ? "unread" : ""} ${open ? "open" : ""}" data-id="${ilan.id}">
+            <div class="card-head" onclick="toggleCard(${ilan.id})">
+              <div class="badges">${badges}</div>
+              <div class="card-title-row">
+                <span class="chevron">${open ? "▾" : "▸"}</span>
+                <div class="card-title">${esc(ilan.baslik)}</div>
+              </div>
+              <div class="card-sub">${altBilgi}</div>
+              ${ilan.not_metni ? `<div class="card-note">Not: ${esc(ilan.not_metni)}</div>` : ""}
+            </div>
+            <div class="card-detail">
+              <div class="info-box">
+                <div class="info-city">📍 Şehirler: ${esc(ilan.konum || "Türkiye / Genel")}</div>
+                <div class="info-date">📅 Tarih / Süre: ${esc(tarihBilgi)}</div>
+                <div class="info-meta">🗓️ ${esc(tipYazi)} • Eklenme: ${esc(ilan.eklenme_tarihi || "-")}</div>
+              </div>
+              <div class="desc-heading">İlan Açıklaması</div>
+              <div class="desc-body">${aciklamaMetni}</div>
+            </div>
+            <div class="card-actions">
+              <a class="btn btn-sm btn-primary grow" href="${esc(safeLink)}" target="_blank" rel="noopener" onclick="markReadOnly(${ilan.id})">İlana Git ↗</a>
+              <button class="btn btn-sm ${ilan.not_metni ? "btn-warn" : ""}" onclick="openNoteModal(${ilan.id})">Not</button>
+              ${ilan.durum !== "gizli" ? `
+                <button class="btn btn-sm ${ilan.durum === "favori" ? "btn-warn" : ""}" onclick="changeStatus(${ilan.id}, 'favori')">★</button>
+                <button class="btn btn-sm ${ilan.durum === "basvuruldu" ? "btn-success" : ""}" onclick="changeStatus(${ilan.id}, 'basvuruldu')">✓</button>
+                <button class="btn btn-sm btn-danger" onclick="changeStatus(${ilan.id}, 'gizli')">✕</button>
+              ` : `
+                <button class="btn btn-sm" onclick="changeStatus(${ilan.id}, 'yeni')">Geri Al</button>
+              `}
+            </div>
+          </article>
+        `;
+      }).join("");
+    }
+
+    async function markReadOnly(id) {
+      const ilan = hamIlanlar.find((x) => x.id === id);
+      if (ilan && !ilan.okundu) {
+        ilan.okundu = true;
+        renderCloudBar();
+        sbFetch(`ilanlar?id=eq.${id}`, {
+          method: "PATCH",
+          body: JSON.stringify({ okundu: true }),
+        }).catch(() => {});
+      }
+    }
+
+    window.toggleCard = (id) => {
+      if (acikKartlar.has(id)) acikKartlar.delete(id);
+      else acikKartlar.add(id);
+      markReadOnly(id);
+      renderAll();
+    };
+
+    window.markReadOnly = markReadOnly;
+
+    window.changeStatus = async (id, hedef) => {
+      const ilan = hamIlanlar.find((x) => x.id === id);
+      if (!ilan) return;
+      const yeni = ilan.durum === hedef ? "yeni" : hedef;
+      const bugun = yeni === "basvuruldu" ? new Date().toLocaleDateString("tr-TR") : "";
+      ilan.durum = yeni;
+      ilan.basvuru_tarihi = bugun;
+      ilan.okundu = true;
+      renderAll();
+      try {
+        await sbFetch(`ilanlar?id=eq.${id}`, {
+          method: "PATCH",
+          body: JSON.stringify({ durum: yeni, basvuru_tarihi: bugun, okundu: true }),
+        });
+      } catch (err) {
+        showToast("Kaydedilemedi: " + err.message);
+      }
+    };
+
+    window.openNoteModal = (id) => {
+      const ilan = hamIlanlar.find((x) => x.id === id);
+      if (!ilan) return;
+      aktifNotId = id;
+      $("noteModalTitle").textContent = `${ilan.sirket} — Not`;
+      $("noteInput").value = ilan.not_metni || "";
+      $("noteModal").classList.add("open");
+      $("noteInput").focus();
+    };
+
+    async function saveNote(metin) {
+      const id = aktifNotId;
+      const ilan = hamIlanlar.find((x) => x.id === id);
+      if (!ilan) return;
+      ilan.not_metni = metin.trim();
+      $("noteModal").classList.remove("open");
+      renderAll();
+      try {
+        await sbFetch(`ilanlar?id=eq.${id}`, {
+          method: "PATCH",
+          body: JSON.stringify({ not_metni: ilan.not_metni }),
+        });
+        showToast("Not kaydedildi");
+      } catch (err) {
+        showToast("Not kaydedilemedi: " + err.message);
+      }
+    }
+
+    function openSettings() {
+      $("cfgUrl").value = cfg.url || "";
+      $("cfgKey").value = cfg.key || "";
+      $("settingsModal").classList.add("open");
+    }
+    window.openSettings = openSettings;
+
+    // --- Web Push Bildirim Yönetimi ---
+    function urlBase64ToUint8Array(base64String) {
+      const padding = "=".repeat((4 - (base64String.length % 4)) % 4);
+      const base64 = (base64String + padding).replace(/-/g, "+").replace(/_/g, "/");
+      const rawData = atob(base64);
+      return Uint8Array.from([...rawData].map((c) => c.charCodeAt(0)));
+    }
+
+    async function pushDurumunuKontrolEt() {
+      if (!("serviceWorker" in navigator) || !("PushManager" in window)) return;
+      try {
+        const reg = await navigator.serviceWorker.ready;
+        const sub = await reg.pushManager.getSubscription();
+        if (sub) {
+          $("pushBtn").textContent = "🔔 Açık";
+          $("pushBtn").classList.add("btn-success");
+        } else {
+          $("pushBtn").textContent = "🔔 Bildirim";
+          $("pushBtn").classList.remove("btn-success");
+        }
+      } catch {}
+    }
+
+    async function bildirimAboneOl() {
+      if (!cfg.url || !cfg.key) {
+        openSettings();
+        showToast("Önce Supabase bağlantısını kaydet.");
+        return;
+      }
+      if (!("serviceWorker" in navigator) || !("PushManager" in window)) {
+        showToast("Bu tarayıcı Web Push desteklemiyor (Android Chrome kullan).");
+        return;
+      }
+      if (!window.VAPID_PUBLIC_KEY) {
+        showToast("vapid.js bulunamadı.");
+        return;
+      }
+      try {
+        const izin = await Notification.requestPermission();
+        if (izin !== "granted") {
+          showToast("Bildirim izni verilmedi.");
+          return;
+        }
+        const reg = await navigator.serviceWorker.ready;
+        let sub = await reg.pushManager.getSubscription();
+        if (!sub) {
+          sub = await reg.pushManager.subscribe({
+            userVisibleOnly: true,
+            applicationServerKey: urlBase64ToUint8Array(window.VAPID_PUBLIC_KEY),
+          });
+        }
+        const subJson = sub.toJSON();
+        await sbFetch("push_abonelikler?on_conflict=endpoint", {
+          method: "POST",
+          headers: { Prefer: "resolution=merge-duplicates" },
+          body: JSON.stringify({
+            endpoint: subJson.endpoint,
+            p256dh: subJson.keys.p256dh,
+            auth: subJson.keys.auth,
+            cihaz: navigator.userAgent.slice(0, 120),
+          }),
+        });
+        await pushDurumunuKontrolEt();
+        showToast("Bildirimler aktif! Yeni ilanlarda bu telefona düşecek.");
+      } catch (err) {
+        showToast("Bildirim hatası: " + err.message);
+      }
+    }
+
+    // --- Event Bağlantıları ---
+    $("citySelect").value = filters.sehir;
+    $("periodSelect").value = filters.donem;
+    $("sourceSelect").value = filters.kaynak;
+
+    $("citySelect").addEventListener("change", (e) => { filters.sehir = e.target.value; saveFilters(); renderAll(); });
+    $("periodSelect").addEventListener("change", (e) => { filters.donem = e.target.value; saveFilters(); renderAll(); });
+    $("sourceSelect").addEventListener("change", (e) => { filters.kaynak = e.target.value; saveFilters(); renderAll(); });
+    $("searchInput").addEventListener("input", () => renderAll());
+
+    $("tabsBar").addEventListener("click", (e) => {
+      const btn = e.target.closest(".tab");
+      if (!btn) return;
+      document.querySelectorAll(".tab").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      filters.sekme = btn.dataset.tab;
+      saveFilters();
+      renderAll();
+    });
+
+    $("refreshBtn").addEventListener("click", () => verileriYukle(false));
+    $("settingsBtn").addEventListener("click", openSettings);
+    $("closeSettingsBtn").addEventListener("click", () => $("settingsModal").classList.remove("open"));
+    $("saveSettingsBtn").addEventListener("click", () => {
+      cfg = {
+        url: $("cfgUrl").value.trim().replace(/\/+$/, ""),
+        key: $("cfgKey").value.trim(),
+      };
+      localStorage.setItem(STORAGE_CFG, JSON.stringify(cfg));
+      $("settingsModal").classList.remove("open");
+      verileriYukle(false);
+    });
+
+    $("closeNoteBtn").addEventListener("click", () => $("noteModal").classList.remove("open"));
+    $("saveNoteBtn").addEventListener("click", () => saveNote($("noteInput").value));
+    $("deleteNoteBtn").addEventListener("click", () => saveNote(""));
+
+    $("markAllBtn").addEventListener("click", async () => {
+      hamIlanlar.forEach((i) => { i.okundu = true; });
+      renderAll();
+      try {
+        await sbFetch("ilanlar?okundu=eq.false", {
+          method: "PATCH",
+          body: JSON.stringify({ okundu: true }),
+        });
+        showToast("Tümü okundu işaretlendi");
+      } catch {}
+    });
+
+    $("pushBtn").addEventListener("click", bildirimAboneOl);
+
+    // Başlatma
+    if ("serviceWorker" in navigator) {
+      navigator.serviceWorker.register("./sw.js").then(() => pushDurumunuKontrolEt()).catch(() => {});
+    }
+    verileriYukle(false);
+  </script>
+</body>
+</html>
