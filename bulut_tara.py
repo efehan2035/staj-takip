@@ -95,6 +95,7 @@ def web_push_gonder(baslik, govde, url="./"):
                 data=payload,
                 vapid_private_key=vapid_private,
                 vapid_claims={"sub": "mailto:stajtakip@example.com"},
+                ttl=86400,
             )
             gonderilen += 1
         except WebPushException as ex:
