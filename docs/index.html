@@ -204,6 +204,23 @@
     .b-belirsiz { background: #52525b; }
     .b-fav { background: #b8860b; }
     .b-basvuru { background: #15803d; }
+    .b-score-high { background: #059669; }
+    .b-score-mid { background: #b45309; }
+    .b-score-low { background: #475569; }
+    .b-deadline { background: #0369a1; }
+    .b-deadline-urgent { background: #b91c1c; }
+    .b-deadline-expired { background: #3f3f46; }
+    .card-ai-summary {
+      margin-top: 7px;
+      margin-left: 16px;
+      padding: 7px 10px;
+      background: rgba(59, 130, 246, 0.1);
+      border-left: 3px solid #38bdf8;
+      border-radius: 6px;
+      font-size: 12.5px;
+      line-height: 1.45;
+      color: #dbeafe;
+    }
     .card-title-row {
       display: flex;
       align-items: flex-start;
@@ -464,7 +481,8 @@
   <script>
     const STORAGE_CFG = "staj_takip_cfg_v1";
     const STORAGE_FILTERS = "staj_takip_filters_v1";
-    const LISTE_SUTUNLARI = "id,link,kaynak,baslik,sirket,konum,tarih,durum,eklenme_tarihi,staj_tipi,not_metni,basvuru_tarihi,okundu";
+    const TEMEL_LISTE_SUTUNLARI = "id,link,kaynak,baslik,sirket,konum,tarih,durum,eklenme_tarihi,staj_tipi,not_metni,basvuru_tarihi,okundu";
+    const LISTE_SUTUNLARI = `${TEMEL_LISTE_SUTUNLARI},ai_puan,ai_ozet,son_basvuru_tarihi`;
     const SAYFA_BOYUTU = 40;
 
     const DONEM_MODLARI = {
@@ -649,6 +667,21 @@
       }
     }
 
+    function sonBasvuruBilgi(isoTarih) {
+      const m = String(isoTarih || "").trim().match(/^(\d{4})-(\d{2})-(\d{2})$/);
+      if (!m) return null;
+      const hedef = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+      const simdi = new Date();
+      const bugun = new Date(simdi.getFullYear(), simdi.getMonth(), simdi.getDate());
+      const fark = Math.round((hedef - bugun) / 86400000);
+      const trTarih = `${m[3]}.${m[2]}.${m[1]}`;
+      if (fark < 0) return { metin: `${trTarih} (Süresi doldu)`, cls: "b-deadline-expired" };
+      if (fark === 0) return { metin: `${trTarih} (Bugün son gün!)`, cls: "b-deadline-urgent" };
+      if (fark === 1) return { metin: `${trTarih} (Yarın son gün!)`, cls: "b-deadline-urgent" };
+      if (fark <= 3) return { metin: `${trTarih} (${fark} gün kaldı)`, cls: "b-deadline-urgent" };
+      return { metin: `${trTarih} (${fark} gün)`, cls: "b-deadline" };
+    }
+
     async function verileriYukle(sessiz = false) {
       if (!cfg.url || !cfg.key) {
         openSettings();
@@ -659,8 +692,15 @@
         $("refreshBtn").disabled = true;
       }
       try {
+        const ilanlarPromise = sbFetch(`ilanlar?select=${LISTE_SUTUNLARI}&order=id.desc&limit=1500`).catch((err) => {
+          const msg = String(err.message || "").toLowerCase();
+          if (msg.includes("ai_puan") || msg.includes("ai_ozet") || msg.includes("son_basvuru_tarihi")) {
+            return sbFetch(`ilanlar?select=${TEMEL_LISTE_SUTUNLARI}&order=id.desc&limit=1500`);
+          }
+          throw err;
+        });
         const [ilanlar, durum] = await Promise.all([
-          sbFetch(`ilanlar?select=${LISTE_SUTUNLARI}&order=id.desc&limit=1500`),
+          ilanlarPromise,
           sbFetch("sistem_durumu?id=eq.1&select=*").catch(() => []),
         ]);
         const eskiAciklamalar = new Map();
@@ -671,9 +711,13 @@
         }
         hamIlanlar = (ilanlar || []).map((i) => {
           const onbellek = eskiAciklamalar.get(i.id);
+          const puanSayi = i.ai_puan !== null && i.ai_puan !== undefined && i.ai_puan !== "" ? Number(i.ai_puan) : null;
           return {
             ...i,
             okundu: i.okundu !== false,
+            ai_puan: Number.isFinite(puanSayi) ? puanSayi : null,
+            ai_ozet: (i.ai_ozet || "").trim(),
+            son_basvuru_tarihi: (i.son_basvuru_tarihi || "").trim(),
             aciklama: onbellek || "",
             _aciklamaYuklendi: Boolean(onbellek),
             _aciklamaYukleniyor: false,
@@ -725,7 +769,7 @@
           if (filters.sekme === "Tümü" && izinliTipler && !izinliTipler.has(i.staj_tipi || "belirsiz")) return false;
           if (!konumUygunMu(i, filters.sehir)) return false;
           if (aranan) {
-            const birlesik = trKucult(`${i.baslik} ${i.sirket} ${i.konum} ${i.not_metni || ""} ${i.aciklama || ""}`);
+            const birlesik = trKucult(`${i.baslik} ${i.sirket} ${i.konum} ${i.not_metni || ""} ${i.ai_ozet || ""} ${i.aciklama || ""}`);
             if (!birlesik.includes(aranan)) return false;
           }
           return true;
@@ -737,6 +781,9 @@
           const ta = oncelik[a.staj_tipi] ?? 2;
           const tb = oncelik[b.staj_tipi] ?? 2;
           if (ta !== tb) return ta - tb;
+          const pa = a.ai_puan || 0;
+          const pb = b.ai_puan || 0;
+          if (pa !== pb) return pb - pa;
           return b.id - a.id;
         });
     }
@@ -770,10 +817,12 @@
           : "Bu ilanın açıklaması bir sonraki bulut taramasında eklenecek. Detay için İlana Git butonunu kullanabilirsin.";
       }
 
+      const sonBasvuru = sonBasvuruBilgi(ilan.son_basvuru_tarihi);
       return `
         <div class="info-box">
           <div class="info-city">📍 Şehirler: ${esc(ilan.konum || "Türkiye / Genel")}</div>
           <div class="info-date">📅 Tarih / Süre: ${esc(tarihBilgi)}</div>
+          ${sonBasvuru ? `<div class="info-date">⏳ Son Başvuru: ${esc(sonBasvuru.metin)}</div>` : ""}
           <div class="info-meta">🗓️ ${esc(tipYazi)} • Eklenme: ${esc(ilan.eklenme_tarihi || "-")}</div>
         </div>
         <div class="desc-heading">İlan Açıklaması</div>
@@ -787,11 +836,15 @@
       const kaynakCls = ilan.kaynak === "Youthall" ? "b-youthall" : ilan.kaynak === "Toptalent" ? "b-toptalent" : "b-linkedin";
       const [tipYazi, tipCls] = TIP_META[ilan.staj_tipi] || TIP_META.belirsiz;
       const safeLink = /^https?:\/\//i.test(ilan.link || "") ? ilan.link : "#";
+      const puanCls = ilan.ai_puan >= 8 ? "b-score-high" : ilan.ai_puan >= 5 ? "b-score-mid" : "b-score-low";
+      const sonBasvuru = sonBasvuruBilgi(ilan.son_basvuru_tarihi);
 
       const badges = [
         unread ? `<span class="badge b-new">YENİ</span>` : "",
         `<span class="badge ${kaynakCls}">${esc(ilan.kaynak)}</span>`,
         `<span class="badge ${tipCls}">${esc(tipYazi)}</span>`,
+        ilan.ai_puan !== null ? `<span class="badge ${puanCls}">🎯 ${ilan.ai_puan}/10</span>` : "",
+        sonBasvuru ? `<span class="badge ${sonBasvuru.cls}">⏳ ${esc(sonBasvuru.metin)}</span>` : "",
         ilan.durum === "favori" ? `<span class="badge b-fav">★ Favori</span>` : "",
         ilan.durum === "basvuruldu" ? `<span class="badge b-basvuru">✓ Başvuruldu${ilan.basvuru_tarihi ? ` (${esc(ilan.basvuru_tarihi)})` : ""}</span>` : "",
       ].filter(Boolean).join("");
@@ -807,6 +860,7 @@
               <div class="card-title">${esc(ilan.baslik)}</div>
             </div>
             <div class="card-sub">${altBilgi}</div>
+            ${ilan.ai_ozet ? `<div class="card-ai-summary">✨ ${esc(ilan.ai_ozet)}</div>` : ""}
             ${ilan.not_metni ? `<div class="card-note">Not: ${esc(ilan.not_metni)}</div>` : ""}
           </div>
           <div class="card-detail">${open ? kartDetayHtml(ilan) : ""}</div>

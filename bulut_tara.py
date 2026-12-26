@@ -6,14 +6,19 @@ from database import (
     veritabani_hazirla,
     mevcut_linkleri_getir,
     aciklamasiz_ilanlari_getir,
+    ai_analizsiz_ilanlari_getir,
     ilan_detay_guncelle,
+    ilan_ai_guncelle,
     ilanlari_kaydet,
     sistem_durumu_guncelle,
     bulut_aktif_mi,
+    son_basvuru_formatla,
+    _ai_sutun_eksik_mi,
     _supabase_tablo_url,
     _supabase_headers,
 )
 from scraper import tum_ilanlari_cek, ilanlari_zenginlestir, eksik_aciklamalari_doldur
+from ai_analiz import ai_aktif_mi, ilan_ai_analiz_et, ilanlari_ai_analiz_et
 
 try:
     from pywebpush import webpush, WebPushException
@@ -26,13 +31,24 @@ def yeni_ilanlari_getir(adet):
     resp = requests.get(
         _supabase_tablo_url("ilanlar"),
         params={
-            "select": "baslik,sirket,konum,kaynak,staj_tipi,link",
+            "select": "baslik,sirket,konum,kaynak,staj_tipi,link,ai_puan,ai_ozet,son_basvuru_tarihi",
             "order": "id.desc",
             "limit": adet,
         },
         headers=_supabase_headers(),
         timeout=15,
     )
+    if _ai_sutun_eksik_mi(resp):
+        resp = requests.get(
+            _supabase_tablo_url("ilanlar"),
+            params={
+                "select": "baslik,sirket,konum,kaynak,staj_tipi,link",
+                "order": "id.desc",
+                "limit": adet,
+            },
+            headers=_supabase_headers(),
+            timeout=15,
+        )
     resp.raise_for_status()
     return resp.json()
 
@@ -117,12 +133,21 @@ def bildirim_gonder(yeni_sayisi, yeni_ilanlar):
         key=lambda x: (
             0 if "izmir" in (x.get("konum") or "").lower() else 1,
             oncelik.get(x.get("staj_tipi"), 2),
+            -(x.get("ai_puan") or 0),
         ),
     )
 
+    def _puan_etiket(item):
+        p = item.get("ai_puan")
+        return f"[{p}/10] " if p is not None else ""
+
+    def _son_tarih_etiket(item):
+        t = son_basvuru_formatla(item.get("son_basvuru_tarihi"))
+        return f" | Son: {t}" if t else ""
+
     # 1. Kendi bağımsız mobil uygulamana Web Push bildirimi
     kisa_satirlar = [
-        f"• {item['sirket']} — {item['baslik']} ({item['konum']})"
+        f"• {_puan_etiket(item)}{item['sirket']} — {item['baslik']} ({item['konum']}){_son_tarih_etiket(item)}"
         for item in sirali[:3]
     ]
     if yeni_sayisi > 3:
@@ -134,10 +159,16 @@ def bildirim_gonder(yeni_sayisi, yeni_ilanlar):
     )
 
     # 2. Opsiyonel yedek kanallar (tanımlıysa)
-    detay_satirlar = [
-        f"• {item['sirket']} - {item['baslik']} ({item['konum']})\n  {item['link']}"
-        for item in sirali[:6]
-    ]
+    detay_satirlar = []
+    for item in sirali[:6]:
+        satir = (
+            f"• {_puan_etiket(item)}{item['sirket']} - {item['baslik']} "
+            f"({item['konum']}){_son_tarih_etiket(item)}"
+        )
+        if item.get("ai_ozet"):
+            satir += f"\n  {item['ai_ozet']}"
+        satir += f"\n  {item['link']}"
+        detay_satirlar.append(satir)
     if yeni_sayisi > 6:
         detay_satirlar.append(f"...ve {yeni_sayisi - 6} yeni ilan daha.")
     govde = "\n".join(detay_satirlar)
@@ -213,6 +244,14 @@ def calistir():
     toplam_liste = ilanlar_genel + ilanlar_izmir
     ilanlari_zenginlestir(toplam_liste, mevcut_linkler=mevcut_linkler, max_detay=25)
 
+    if ai_aktif_mi():
+        ai_yeni = ilanlari_ai_analiz_et(
+            toplam_liste, mevcut_linkler=mevcut_linkler, max_analiz=15
+        )
+        print(f"Gemini AI: {ai_yeni} yeni ilan analiz edildi.")
+    else:
+        print("GEMINI_API_KEY tanımlı değil, AI analizi atlandı.")
+
     yeni_sayisi = ilanlari_kaydet(toplam_liste)
     print(f"Toplam {len(toplam_liste)} ilan işlendi, {yeni_sayisi} YENİ ilan Supabase'e eklendi.")
 
@@ -225,6 +264,30 @@ def calistir():
             except Exception as e:
                 print(f"Detay güncelleme hatası (id={ilan_id}): {e}")
         print(f"{len(guncellenenler)} eski ilanın açıklama/şehir/dönem bilgisi tamamlandı.")
+
+    if ai_aktif_mi():
+        ai_eksikler = ai_analizsiz_ilanlari_getir(limit=10)
+        ai_tamamlanan = 0
+        for idx, ilan in enumerate(ai_eksikler, 1):
+            sonuc = ilan_ai_analiz_et(ilan)
+            if sonuc:
+                try:
+                    kaydedildi = ilan_ai_guncelle(
+                        ilan["id"],
+                        sonuc["ai_puan"],
+                        sonuc["ai_ozet"],
+                        son_basvuru_tarihi=sonuc["son_basvuru_tarihi"],
+                        konum=sonuc.get("konum"),
+                        staj_tipi=sonuc.get("staj_tipi"),
+                    )
+                    if kaydedildi:
+                        ai_tamamlanan += 1
+                except Exception as e:
+                    print(f"AI güncelleme hatası (id={ilan['id']}): {e}")
+            if idx < len(ai_eksikler):
+                time.sleep(1.5)
+        if ai_eksikler:
+            print(f"Gemini AI: {ai_tamamlanan}/{len(ai_eksikler)} eski ilan analiz edildi.")
 
     ozet_parcalari = [f"{k}: {v}" for k, v in ozet_1.items()]
     if ozet_2.get("LinkedIn"):

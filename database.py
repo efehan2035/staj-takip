@@ -280,8 +280,33 @@ def tarih_ve_sure_cikar(aciklama, baslik=""):
     return "İlanda tarih aralığı belirtilmemiş"
 
 
-def son_basvuru_cikar(aciklama, ilan_tarihi=""):
-    """Açıklamada son başvuru tarihi varsa çeker, yoksa ilan tarihini döndürür."""
+def son_basvuru_formatla(iso_tarih):
+    """YYYY-MM-DD biçimindeki son başvuru tarihini okunaklı TR tarih + kalan gün olarak döndürür."""
+    metin = str(iso_tarih or "").strip()
+    if not re.fullmatch(r"20\d{2}-\d{2}-\d{2}", metin):
+        return ""
+    try:
+        hedef = datetime.strptime(metin, "%Y-%m-%d").date()
+        bugun = datetime.now(TR_SAAT_DILIMI).date()
+        fark = (hedef - bugun).days
+        tr_tarih = hedef.strftime("%d.%m.%Y")
+        if fark < 0:
+            return f"{tr_tarih} (Süresi doldu)"
+        if fark == 0:
+            return f"{tr_tarih} (Bugün son gün!)"
+        if fark == 1:
+            return f"{tr_tarih} (Yarın son gün!)"
+        return f"{tr_tarih} ({fark} gün kaldı)"
+    except ValueError:
+        return ""
+
+
+def son_basvuru_cikar(aciklama, ilan_tarihi="", son_basvuru_tarihi=""):
+    """Kesin AI son başvuru tarihi varsa onu, yoksa açıklamadan regex ile çekip döndürür."""
+    if son_basvuru_tarihi:
+        formatli = son_basvuru_formatla(son_basvuru_tarihi)
+        if formatli:
+            return f"Son Başvuru: {formatli}"
     metin = html_temizle(aciklama or "", max_uzunluk=6000)
     m = re.search(
         r"(?:son\s+başvuru(?:\s+tarihi)?|application\s+deadline|deadline)\s*[:：\-]\s*([^\n.;]{3,45})",
@@ -462,13 +487,19 @@ def veritabani_hazirla():
                 not_metni TEXT DEFAULT '',
                 basvuru_tarihi TEXT DEFAULT '',
                 aciklama TEXT DEFAULT '',
-                okundu INTEGER DEFAULT 0
+                okundu INTEGER DEFAULT 0,
+                ai_puan INTEGER DEFAULT NULL,
+                ai_ozet TEXT DEFAULT '',
+                son_basvuru_tarihi TEXT DEFAULT ''
             )
             """
         )
         for col_sql in (
             "ALTER TABLE ilanlar ADD COLUMN aciklama TEXT DEFAULT ''",
             "ALTER TABLE ilanlar ADD COLUMN okundu INTEGER DEFAULT 1",
+            "ALTER TABLE ilanlar ADD COLUMN ai_puan INTEGER DEFAULT NULL",
+            "ALTER TABLE ilanlar ADD COLUMN ai_ozet TEXT DEFAULT ''",
+            "ALTER TABLE ilanlar ADD COLUMN son_basvuru_tarihi TEXT DEFAULT ''",
         ):
             try:
                 conn.execute(col_sql)
@@ -531,6 +562,96 @@ def aciklamasiz_ilanlari_getir(limit=15):
             (limit,),
         ).fetchall()
         return [dict(r) for r in rows]
+
+
+def _ai_sutun_eksik_mi(resp):
+    if resp.status_code != 400:
+        return False
+    txt = (resp.text or "").lower()
+    return any(c in txt for c in ("ai_puan", "ai_ozet", "son_basvuru_tarihi"))
+
+
+def ai_analizsiz_ilanlari_getir(limit=10):
+    """Açıklaması mevcut olup henüz Gemini AI analizi yapılmamış ilanları getirir."""
+    if bulut_aktif_mi():
+        resp = requests.get(
+            _supabase_tablo_url("ilanlar"),
+            params={
+                "select": "id,link,baslik,sirket,konum,tarih,kaynak,staj_tipi,aciklama",
+                "ai_puan": "is.null",
+                "aciklama": "neq.",
+                "order": "id.desc",
+                "limit": limit,
+            },
+            headers=_supabase_headers(),
+            timeout=15,
+        )
+        if _ai_sutun_eksik_mi(resp):
+            print("Supabase'de AI sütunları eksik — supabase_migration.sql çalıştırılmalı.")
+            return []
+        resp.raise_for_status()
+        satirlar = resp.json()
+    else:
+        with closing(_baglan()) as conn:
+            rows = conn.execute(
+                """
+                SELECT id, link, baslik, sirket, konum, tarih, kaynak, staj_tipi, aciklama
+                FROM ilanlar
+                WHERE ai_puan IS NULL AND aciklama IS NOT NULL AND aciklama != ''
+                ORDER BY id DESC LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+            satirlar = [dict(r) for r in rows]
+
+    return [
+        r
+        for r in satirlar
+        if (r.get("aciklama") or "").strip()
+        and not (r.get("aciklama") or "").startswith("Açıklama metni kaynaktan otomatik okunamadı")
+    ]
+
+
+def ilan_ai_guncelle(
+    ilan_id,
+    ai_puan,
+    ai_ozet,
+    son_basvuru_tarihi="",
+    konum=None,
+    staj_tipi=None,
+):
+    guncelleme = {
+        "ai_puan": int(ai_puan) if ai_puan is not None else None,
+        "ai_ozet": (ai_ozet or "").strip(),
+        "son_basvuru_tarihi": (son_basvuru_tarihi or "").strip(),
+    }
+    if konum:
+        guncelleme["konum"] = konum
+    if staj_tipi and staj_tipi != "belirsiz":
+        guncelleme["staj_tipi"] = staj_tipi
+
+    if bulut_aktif_mi():
+        resp = requests.patch(
+            _supabase_tablo_url("ilanlar"),
+            params={"id": f"eq.{ilan_id}"},
+            headers=_supabase_headers(),
+            json=guncelleme,
+            timeout=15,
+        )
+        if _ai_sutun_eksik_mi(resp):
+            print("Supabase'de AI sütunları eksik — supabase_migration.sql çalıştırılmalı.")
+            return False
+        resp.raise_for_status()
+        return True
+
+    with closing(_baglan()) as conn:
+        set_sql = ", ".join(f"{k} = ?" for k in guncelleme)
+        conn.execute(
+            f"UPDATE ilanlar SET {set_sql} WHERE id = ?",
+            (*guncelleme.values(), ilan_id),
+        )
+        conn.commit()
+    return True
 
 
 def ilan_detay_guncelle(ilan_id, aciklama, konum=None, staj_tipi=None):
@@ -715,6 +836,9 @@ def ilanlari_kaydet(ilanlar):
                 "basvuru_tarihi": "",
                 "aciklama": aciklama,
                 "okundu": False,
+                "ai_puan": ilan.get("ai_puan"),
+                "ai_ozet": (ilan.get("ai_ozet") or "").strip(),
+                "son_basvuru_tarihi": (ilan.get("son_basvuru_tarihi") or "").strip(),
             })
             mevcut_linkler.add(link)
             if anahtar:
@@ -732,6 +856,25 @@ def ilanlari_kaydet(ilanlar):
             json=eklenecekler,
             timeout=20,
         )
+        if _ai_sutun_eksik_mi(kayit_resp):
+            print("Supabase'de AI sütunları henüz yok; AI alanları olmadan kaydediliyor.")
+            temel_eklenecekler = [
+                {
+                    k: v
+                    for k, v in satir.items()
+                    if k not in ("ai_puan", "ai_ozet", "son_basvuru_tarihi")
+                }
+                for satir in eklenecekler
+            ]
+            kayit_resp = requests.post(
+                _supabase_tablo_url("ilanlar"),
+                params={"on_conflict": "link"},
+                headers=_supabase_headers(
+                    {"Prefer": "resolution=ignore-duplicates,return=representation"}
+                ),
+                json=temel_eklenecekler,
+                timeout=20,
+            )
         kayit_resp.raise_for_status()
         return len(kayit_resp.json())
 
@@ -760,12 +903,15 @@ def ilanlari_kaydet(ilanlar):
             cursor.execute(
                 """
                 INSERT OR IGNORE INTO ilanlar
-                (link, kaynak, baslik, sirket, konum, tarih, durum, eklenme_tarihi, staj_tipi, ilan_anahtari, aciklama, okundu)
-                VALUES (?, ?, ?, ?, ?, ?, 'yeni', ?, ?, ?, ?, 0)
+                (link, kaynak, baslik, sirket, konum, tarih, durum, eklenme_tarihi, staj_tipi, ilan_anahtari, aciklama, okundu, ai_puan, ai_ozet, son_basvuru_tarihi)
+                VALUES (?, ?, ?, ?, ?, ?, 'yeni', ?, ?, ?, ?, 0, ?, ?, ?)
                 """,
                 (
                     ilan["link"], ilan["kaynak"], ilan["baslik"], ilan["sirket"],
                     konum, ilan["tarih"], simdi, staj_tipi, anahtar, aciklama,
+                    ilan.get("ai_puan"),
+                    (ilan.get("ai_ozet") or "").strip(),
+                    (ilan.get("son_basvuru_tarihi") or "").strip(),
                 ),
             )
             if cursor.rowcount > 0:
@@ -841,10 +987,11 @@ def veritabanini_temizle():
         conn.commit()
 
 
-LISTE_SUTUNLARI = (
+TEMEL_LISTE_SUTUNLARI = (
     "id,link,kaynak,baslik,sirket,konum,tarih,durum,"
     "eklenme_tarihi,staj_tipi,not_metni,basvuru_tarihi,okundu"
 )
+LISTE_SUTUNLARI = f"{TEMEL_LISTE_SUTUNLARI},ai_puan,ai_ozet,son_basvuru_tarihi"
 
 
 def ilan_aciklama_getir(ilan_id):
@@ -880,6 +1027,13 @@ def tum_ham_ilanlari_getir(aciklama_dahil=False):
             headers=_supabase_headers(),
             timeout=15,
         )
+        if not aciklama_dahil and _ai_sutun_eksik_mi(resp):
+            resp = requests.get(
+                _supabase_tablo_url("ilanlar"),
+                params={"select": TEMEL_LISTE_SUTUNLARI, "order": "id.desc", "limit": 1500},
+                headers=_supabase_headers(),
+                timeout=15,
+            )
         resp.raise_for_status()
         satirlar = resp.json()
     else:
@@ -893,6 +1047,14 @@ def tum_ham_ilanlari_getir(aciklama_dahil=False):
 
     for ilan in satirlar:
         ilan["okundu"] = bool(ilan.get("okundu", True))
+        ham_puan = ilan.get("ai_puan")
+        try:
+            ilan["ai_puan"] = int(ham_puan) if ham_puan is not None else None
+        except (TypeError, ValueError):
+            ilan["ai_puan"] = None
+        ilan["ai_ozet"] = (ilan.get("ai_ozet") or "").strip()
+        ilan["son_basvuru_tarihi"] = (ilan.get("son_basvuru_tarihi") or "").strip()
+
         if aciklama_dahil:
             ham_aciklama = ilan.get("aciklama") or ""
             ilan["_html_kirli"] = html_kirli_mi(ham_aciklama)
@@ -952,7 +1114,7 @@ def ilanlari_filtrele(
         if aranan:
             birlesik = tr_kucult(
                 f"{ilan['baslik']} {ilan['sirket']} {ilan['konum']} "
-                f"{ilan.get('not_metni', '')} {ilan.get('aciklama', '')}"
+                f"{ilan.get('not_metni', '')} {ilan.get('ai_ozet', '')} {ilan.get('aciklama', '')}"
             )
             if aranan not in birlesik:
                 continue
@@ -983,6 +1145,7 @@ def ilanlari_filtrele(
         key=lambda x: (
             0 if not x.get("okundu", True) else 1,
             oncelik.get(x["staj_tipi"], 2),
+            -(x.get("ai_puan") or 0),
             -x["id"],
         )
     )

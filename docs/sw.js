@@ -1,4 +1,4 @@
-const CACHE_NAME = "staj-takip-v2";
+const CACHE_NAME = "staj-takip-v3";
 const STATIC_ASSETS = ["./", "./index.html", "./manifest.json", "./vapid.js", "./icon-192.png", "./icon-512.png"];
 
 self.addEventListener("install", (event) => {

@@ -11,6 +11,7 @@ from tkinter import messagebox
 from urllib.parse import quote
 import customtkinter as ctk
 from scraper import tum_ilanlari_cek, ilanlari_zenginlestir, ilan_detay_cek
+from ai_analiz import ai_aktif_mi, ilanlari_ai_analiz_et
 from database import (
     veritabani_hazirla,
     mevcut_linkleri_getir,
@@ -30,6 +31,7 @@ from database import (
     staj_tipi_tespit,
     tarih_ve_sure_cikar,
     son_basvuru_cikar,
+    son_basvuru_formatla,
     html_temizle,
     tr_kucult,
 )
@@ -719,6 +721,13 @@ class StajTakipApp(ctk.CTk):
                 max_detay=20,
                 ilerleme_callback=self._ilerleme_guncelle,
             )
+            if ai_aktif_mi():
+                ilanlari_ai_analiz_et(
+                    ilanlar,
+                    mevcut_linkler=mevcut_linkler,
+                    max_analiz=10,
+                    ilerleme_callback=self._ilerleme_guncelle,
+                )
             yeni_sayisi = ilanlari_kaydet(ilanlar)
             if not self.kapaniyor:
                 self.after(
@@ -932,6 +941,39 @@ class StajTakipApp(ctk.CTk):
         )
         tip_rozet.pack(side="left", padx=(0, 6))
 
+        ai_puan = ilan.get("ai_puan")
+        if ai_puan is not None:
+            puan_renk = "#059669" if ai_puan >= 8 else ("#b45309" if ai_puan >= 5 else "#475569")
+            ctk.CTkLabel(
+                ust_satir,
+                text=f"🎯 {ai_puan}/10",
+                fg_color=puan_renk,
+                corner_radius=6,
+                padx=8,
+                pady=2,
+                font=("Segoe UI", 11, "bold"),
+                cursor="hand2",
+            ).pack(side="left", padx=(0, 6))
+
+        son_basvuru_etiket = son_basvuru_formatla(ilan.get("son_basvuru_tarihi"))
+        if son_basvuru_etiket:
+            if "Bugün" in son_basvuru_etiket or "Yarın" in son_basvuru_etiket:
+                tarih_renk = "#b91c1c"
+            elif "Süresi doldu" in son_basvuru_etiket:
+                tarih_renk = "#3f3f46"
+            else:
+                tarih_renk = "#0369a1"
+            ctk.CTkLabel(
+                ust_satir,
+                text=f"⏳ {son_basvuru_etiket}",
+                fg_color=tarih_renk,
+                corner_radius=6,
+                padx=8,
+                pady=2,
+                font=("Segoe UI", 11, "bold"),
+                cursor="hand2",
+            ).pack(side="left", padx=(0, 6))
+
         if ilan["durum"] == "favori":
             ctk.CTkLabel(
                 ust_satir,
@@ -978,6 +1020,18 @@ class StajTakipApp(ctk.CTk):
             cursor="hand2",
         )
         alt_bilgi_etiket.pack(anchor="w", padx=(22, 0), pady=(5, 0))
+
+        if ilan.get("ai_ozet"):
+            ctk.CTkLabel(
+                sol_kutu,
+                text=f"✨ {ilan['ai_ozet']}",
+                font=("Segoe UI", 12),
+                text_color="#cbd5e1",
+                anchor="w",
+                justify="left",
+                wraplength=760,
+                cursor="hand2",
+            ).pack(anchor="w", padx=(22, 0), pady=(4, 0))
 
         if ilan.get("not_metni"):
             ctk.CTkLabel(
@@ -1101,7 +1155,11 @@ class StajTakipApp(ctk.CTk):
             ilan["aciklama"] = aciklama
 
             tarih_araligi = tarih_ve_sure_cikar(aciklama, ilan["baslik"])
-            son_basvuru = son_basvuru_cikar(aciklama, ilan.get("tarih", ""))
+            son_basvuru = son_basvuru_cikar(
+                aciklama,
+                ilan.get("tarih", ""),
+                son_basvuru_tarihi=ilan.get("son_basvuru_tarihi", ""),
+            )
 
             bilgi_sehir.configure(text=f"📍 Şehirler:  {ilan['konum']}")
             bilgi_tarih.configure(text=f"📅 Tarih / Süre:  {tarih_araligi}")
