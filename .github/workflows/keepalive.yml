@@ -1,0 +1,47 @@
+name: 60 Gün Kilidi Önlemi (Keepalive)
+
+on:
+  schedule:
+    # Her Pazartesi UTC 03:00 (TR 06:00) kontrol eder; son commit 45 günü geçtiyse boş commit atar
+    - cron: "0 3 * * 1"
+  workflow_dispatch:
+    inputs:
+      zorla:
+        description: "45 gün dolmadan da test için boş commit at"
+        required: false
+        default: "hayir"
+        type: choice
+        options:
+          - hayir
+          - evet
+
+permissions:
+  contents: write
+
+jobs:
+  keepalive:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Depoyu indir
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Son aktiviteyi kontrol et ve gerekirse boş commit at
+        env:
+          ZORLA: ${{ github.event.inputs.zorla }}
+        run: |
+          SON_COMMIT_TS=$(git log -1 --format=%ct)
+          SIMDI_TS=$(date +%s)
+          GECEN_GUN=$(( (SIMDI_TS - SON_COMMIT_TS) / 86400 ))
+          echo "Son committen bu yana geçen gün: ${GECEN_GUN}"
+
+          if [ "${GECEN_GUN}" -ge 45 ] || [ "${ZORLA}" = "evet" ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git commit --allow-empty -m "chore: 60 gun kilidi onlemi [skip ci]"
+            git push
+            echo "Keepalive boş commit gönderildi."
+          else
+            echo "Depo aktif (${GECEN_GUN} gün < 45 gün), işlem gerekmiyor."
+          fi

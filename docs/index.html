@@ -288,6 +288,15 @@
       font-size: 14px;
       line-height: 1.6;
     }
+    .load-more-wrap {
+      padding: 6px 0 10px;
+      display: flex;
+      justify-content: center;
+    }
+    .load-more-wrap .btn {
+      width: 100%;
+      padding: 11px 14px;
+    }
     .modal-backdrop {
       position: fixed;
       inset: 0;
@@ -373,7 +382,7 @@
   </header>
 
   <section class="controls">
-    <input id="searchInput" type="text" placeholder="Şirket, pozisyon, açıklama veya not ara..." />
+    <input id="searchInput" type="text" placeholder="Şirket, pozisyon, konum veya not ara..." />
     <div class="filter-grid">
       <select id="citySelect">
         <option value="Tüm Türkiye">Tüm Türkiye</option>
@@ -455,6 +464,8 @@
   <script>
     const STORAGE_CFG = "staj_takip_cfg_v1";
     const STORAGE_FILTERS = "staj_takip_filters_v1";
+    const LISTE_SUTUNLARI = "id,link,kaynak,baslik,sirket,konum,tarih,durum,eklenme_tarihi,staj_tipi,not_metni,basvuru_tarihi,okundu";
+    const SAYFA_BOYUTU = 40;
 
     const DONEM_MODLARI = {
       "Yaz & Kısa Dönem": new Set(["yaz", "kisa_donem"]),
@@ -499,6 +510,9 @@
     });
 
     let hamIlanlar = [];
+    let sonFiltreliListe = [];
+    let gosterilenAdet = SAYFA_BOYUTU;
+    let lazyObserver = null;
     let sistemDurumu = null;
     let acikKartlar = new Set();
     let aktifNotId = null;
@@ -646,14 +660,26 @@
       }
       try {
         const [ilanlar, durum] = await Promise.all([
-          sbFetch("ilanlar?select=*&order=id.desc&limit=1500"),
+          sbFetch(`ilanlar?select=${LISTE_SUTUNLARI}&order=id.desc&limit=1500`),
           sbFetch("sistem_durumu?id=eq.1&select=*").catch(() => []),
         ]);
-        hamIlanlar = (ilanlar || []).map((i) => ({
-          ...i,
-          okundu: i.okundu !== false,
-          aciklama: htmlTemizle(i.aciklama || ""),
-        }));
+        const eskiAciklamalar = new Map();
+        for (const eski of hamIlanlar) {
+          if (eski._aciklamaYuklendi && eski.aciklama) {
+            eskiAciklamalar.set(eski.id, eski.aciklama);
+          }
+        }
+        hamIlanlar = (ilanlar || []).map((i) => {
+          const onbellek = eskiAciklamalar.get(i.id);
+          return {
+            ...i,
+            okundu: i.okundu !== false,
+            aciklama: onbellek || "",
+            _aciklamaYuklendi: Boolean(onbellek),
+            _aciklamaYukleniyor: false,
+            _aciklamaHata: "",
+          };
+        });
         sistemDurumu = Array.isArray(durum) && durum.length ? durum[0] : null;
         renderAll();
       } catch (err) {
@@ -729,77 +755,195 @@
       $("markAllBtn").style.display = okunmamis > 0 ? "inline-flex" : "none";
     }
 
+    function kartDetayHtml(ilan) {
+      const [tipYazi] = TIP_META[ilan.staj_tipi] || TIP_META.belirsiz;
+      let tarihBilgi = "Yükleniyor...";
+      let aciklamaMetni = "İlan açıklaması yükleniyor...";
+
+      if (ilan._aciklamaHata) {
+        tarihBilgi = "Bilgi alınamadı";
+        aciklamaMetni = esc(ilan._aciklamaHata);
+      } else if (ilan._aciklamaYuklendi) {
+        tarihBilgi = tarihVeSureCikar(ilan.aciklama, ilan.baslik);
+        aciklamaMetni = ilan.aciklama
+          ? esc(ilan.aciklama.slice(0, 3200)) + (ilan.aciklama.length > 3200 ? "\n\n... (devamı için İlana Git)" : "")
+          : "Bu ilanın açıklaması bir sonraki bulut taramasında eklenecek. Detay için İlana Git butonunu kullanabilirsin.";
+      }
+
+      return `
+        <div class="info-box">
+          <div class="info-city">📍 Şehirler: ${esc(ilan.konum || "Türkiye / Genel")}</div>
+          <div class="info-date">📅 Tarih / Süre: ${esc(tarihBilgi)}</div>
+          <div class="info-meta">🗓️ ${esc(tipYazi)} • Eklenme: ${esc(ilan.eklenme_tarihi || "-")}</div>
+        </div>
+        <div class="desc-heading">İlan Açıklaması</div>
+        <div class="desc-body">${aciklamaMetni}</div>
+      `;
+    }
+
+    function kartHtml(ilan) {
+      const unread = !ilan.okundu;
+      const open = acikKartlar.has(ilan.id);
+      const kaynakCls = ilan.kaynak === "Youthall" ? "b-youthall" : ilan.kaynak === "Toptalent" ? "b-toptalent" : "b-linkedin";
+      const [tipYazi, tipCls] = TIP_META[ilan.staj_tipi] || TIP_META.belirsiz;
+      const safeLink = /^https?:\/\//i.test(ilan.link || "") ? ilan.link : "#";
+
+      const badges = [
+        unread ? `<span class="badge b-new">YENİ</span>` : "",
+        `<span class="badge ${kaynakCls}">${esc(ilan.kaynak)}</span>`,
+        `<span class="badge ${tipCls}">${esc(tipYazi)}</span>`,
+        ilan.durum === "favori" ? `<span class="badge b-fav">★ Favori</span>` : "",
+        ilan.durum === "basvuruldu" ? `<span class="badge b-basvuru">✓ Başvuruldu${ilan.basvuru_tarihi ? ` (${esc(ilan.basvuru_tarihi)})` : ""}</span>` : "",
+      ].filter(Boolean).join("");
+
+      const altBilgi = [ilan.sirket, ilan.konum, ilan.tarih].filter(Boolean).map(esc).join(" • ");
+
+      return `
+        <article class="card ${unread ? "unread" : ""} ${open ? "open" : ""}" data-id="${ilan.id}">
+          <div class="card-head" onclick="toggleCard(${ilan.id})">
+            <div class="badges">${badges}</div>
+            <div class="card-title-row">
+              <span class="chevron">${open ? "▾" : "▸"}</span>
+              <div class="card-title">${esc(ilan.baslik)}</div>
+            </div>
+            <div class="card-sub">${altBilgi}</div>
+            ${ilan.not_metni ? `<div class="card-note">Not: ${esc(ilan.not_metni)}</div>` : ""}
+          </div>
+          <div class="card-detail">${open ? kartDetayHtml(ilan) : ""}</div>
+          <div class="card-actions">
+            <a class="btn btn-sm btn-primary grow" href="${esc(safeLink)}" target="_blank" rel="noopener" onclick="markReadOnly(${ilan.id})">İlana Git ↗</a>
+            <button class="btn btn-sm ${ilan.not_metni ? "btn-warn" : ""}" onclick="openNoteModal(${ilan.id})">Not</button>
+            ${ilan.durum !== "gizli" ? `
+              <button class="btn btn-sm ${ilan.durum === "favori" ? "btn-warn" : ""}" onclick="changeStatus(${ilan.id}, 'favori')">★</button>
+              <button class="btn btn-sm ${ilan.durum === "basvuruldu" ? "btn-success" : ""}" onclick="changeStatus(${ilan.id}, 'basvuruldu')">✓</button>
+              <button class="btn btn-sm btn-danger" onclick="changeStatus(${ilan.id}, 'gizli')">✕</button>
+            ` : `
+              <button class="btn btn-sm" onclick="changeStatus(${ilan.id}, 'yeni')">Geri Al</button>
+            `}
+          </div>
+        </article>
+      `;
+    }
+
+    function kartDetayGuncelle(id) {
+      const ilan = hamIlanlar.find((x) => x.id === id);
+      const cardEl = document.querySelector(`.card[data-id="${id}"]`);
+      if (!ilan || !cardEl) return;
+      const detailEl = cardEl.querySelector(".card-detail");
+      if (detailEl) detailEl.innerHTML = kartDetayHtml(ilan);
+    }
+
+    async function aciklamaYukle(id) {
+      const ilan = hamIlanlar.find((x) => x.id === id);
+      if (!ilan || ilan._aciklamaYuklendi || ilan._aciklamaYukleniyor) return;
+      ilan._aciklamaYukleniyor = true;
+      ilan._aciklamaHata = "";
+      kartDetayGuncelle(id);
+      try {
+        const rows = await sbFetch(`ilanlar?id=eq.${id}&select=aciklama&limit=1`);
+        const ham = Array.isArray(rows) && rows.length ? (rows[0].aciklama || "") : "";
+        ilan.aciklama = htmlTemizle(ham);
+        ilan._aciklamaYuklendi = true;
+      } catch (err) {
+        ilan._aciklamaHata = "Açıklama yüklenemedi (" + err.message + "). Tekrar dokunarak deneyebilirsin.";
+      } finally {
+        ilan._aciklamaYukleniyor = false;
+        kartDetayGuncelle(id);
+      }
+    }
+
+    function dahaFazlaGozlemciBagla() {
+      if (lazyObserver) {
+        lazyObserver.disconnect();
+        lazyObserver = null;
+      }
+      const sentinel = $("loadMoreWrap");
+      if (!sentinel || !("IntersectionObserver" in window)) return;
+      lazyObserver = new IntersectionObserver(
+        (entries) => {
+          if (entries.some((e) => e.isIntersecting)) {
+            sonrakiSayfayiEkle();
+          }
+        },
+        { rootMargin: "240px" }
+      );
+      lazyObserver.observe(sentinel);
+    }
+
+    function dahaFazlaButonuHtml(kalan) {
+      const sonraki = Math.min(SAYFA_BOYUTU, kalan);
+      return `
+        <div id="loadMoreWrap" class="load-more-wrap">
+          <button class="btn" onclick="sonrakiSayfayiEkle()">Daha Fazla Göster (+${sonraki} / kalan ${kalan} ilan)</button>
+        </div>
+      `;
+    }
+
+    window.sonrakiSayfayiEkle = () => {
+      if (gosterilenAdet >= sonFiltreliListe.length) return;
+      const onceki = gosterilenAdet;
+      gosterilenAdet = Math.min(gosterilenAdet + SAYFA_BOYUTU, sonFiltreliListe.length);
+      const wrap = $("loadMoreWrap");
+      if (wrap) wrap.remove();
+
+      const parcaHtml = sonFiltreliListe.slice(onceki, gosterilenAdet).map(kartHtml).join("");
+      $("list").insertAdjacentHTML("beforeend", parcaHtml);
+
+      const kalan = sonFiltreliListe.length - gosterilenAdet;
+      if (kalan > 0) {
+        $("list").insertAdjacentHTML("beforeend", dahaFazlaButonuHtml(kalan));
+        dahaFazlaGozlemciBagla();
+      } else if (lazyObserver) {
+        lazyObserver.disconnect();
+        lazyObserver = null;
+      }
+      gosterimSayisiniGuncelle();
+    };
+
+    function gosterimSayisiniGuncelle() {
+      const toplam = sonFiltreliListe.length;
+      const gosterilen = Math.min(gosterilenAdet, toplam);
+      $("countText").textContent = gosterilen < toplam
+        ? `${filters.sehir} • ${gosterilen}/${toplam} ilan`
+        : `${filters.sehir} • ${toplam} ilan`;
+    }
+
     function renderAll() {
       renderCloudBar();
       const liste = filtreliIlanlar();
-      $("countText").textContent = `${filters.sehir} • ${liste.length} ilan`;
+      sonFiltreliListe = liste;
+
+      if (lazyObserver) {
+        lazyObserver.disconnect();
+        lazyObserver = null;
+      }
 
       if (!liste.length) {
+        gosterimSayisiniGuncelle();
         $("list").innerHTML = `<div class="empty">Bu filtrede kayıtlı ilan görünmüyor.<br>Farklı bir şehir veya "Uzun Dönem Hariç" filtresini deneyebilirsin.</div>`;
         return;
       }
 
-      $("list").innerHTML = liste.map((ilan) => {
-        const unread = !ilan.okundu;
-        const open = acikKartlar.has(ilan.id);
-        const kaynakCls = ilan.kaynak === "Youthall" ? "b-youthall" : ilan.kaynak === "Toptalent" ? "b-toptalent" : "b-linkedin";
-        const [tipYazi, tipCls] = TIP_META[ilan.staj_tipi] || TIP_META.belirsiz;
-        const tarihBilgi = tarihVeSureCikar(ilan.aciklama, ilan.baslik);
-        const safeLink = /^https?:\/\//i.test(ilan.link || "") ? ilan.link : "#";
+      const gorunen = liste.slice(0, gosterilenAdet);
+      const kalan = liste.length - gorunen.length;
+      $("list").innerHTML =
+        gorunen.map(kartHtml).join("") +
+        (kalan > 0 ? dahaFazlaButonuHtml(kalan) : "");
 
-        const badges = [
-          unread ? `<span class="badge b-new">YENİ</span>` : "",
-          `<span class="badge ${kaynakCls}">${esc(ilan.kaynak)}</span>`,
-          `<span class="badge ${tipCls}">${esc(tipYazi)}</span>`,
-          ilan.durum === "favori" ? `<span class="badge b-fav">★ Favori</span>` : "",
-          ilan.durum === "basvuruldu" ? `<span class="badge b-basvuru">✓ Başvuruldu${ilan.basvuru_tarihi ? ` (${esc(ilan.basvuru_tarihi)})` : ""}</span>` : "",
-        ].filter(Boolean).join("");
-
-        const altBilgi = [ilan.sirket, ilan.konum, ilan.tarih].filter(Boolean).map(esc).join(" • ");
-        const aciklamaMetni = ilan.aciklama
-          ? esc(ilan.aciklama.slice(0, 3200)) + (ilan.aciklama.length > 3200 ? "\n\n... (devamı için İlana Git)" : "")
-          : "Bu ilanın açıklaması bir sonraki bulut taramasında eklenecek. Detay için İlana Git butonunu kullanabilirsin.";
-
-        return `
-          <article class="card ${unread ? "unread" : ""} ${open ? "open" : ""}" data-id="${ilan.id}">
-            <div class="card-head" onclick="toggleCard(${ilan.id})">
-              <div class="badges">${badges}</div>
-              <div class="card-title-row">
-                <span class="chevron">${open ? "▾" : "▸"}</span>
-                <div class="card-title">${esc(ilan.baslik)}</div>
-              </div>
-              <div class="card-sub">${altBilgi}</div>
-              ${ilan.not_metni ? `<div class="card-note">Not: ${esc(ilan.not_metni)}</div>` : ""}
-            </div>
-            <div class="card-detail">
-              <div class="info-box">
-                <div class="info-city">📍 Şehirler: ${esc(ilan.konum || "Türkiye / Genel")}</div>
-                <div class="info-date">📅 Tarih / Süre: ${esc(tarihBilgi)}</div>
-                <div class="info-meta">🗓️ ${esc(tipYazi)} • Eklenme: ${esc(ilan.eklenme_tarihi || "-")}</div>
-              </div>
-              <div class="desc-heading">İlan Açıklaması</div>
-              <div class="desc-body">${aciklamaMetni}</div>
-            </div>
-            <div class="card-actions">
-              <a class="btn btn-sm btn-primary grow" href="${esc(safeLink)}" target="_blank" rel="noopener" onclick="markReadOnly(${ilan.id})">İlana Git ↗</a>
-              <button class="btn btn-sm ${ilan.not_metni ? "btn-warn" : ""}" onclick="openNoteModal(${ilan.id})">Not</button>
-              ${ilan.durum !== "gizli" ? `
-                <button class="btn btn-sm ${ilan.durum === "favori" ? "btn-warn" : ""}" onclick="changeStatus(${ilan.id}, 'favori')">★</button>
-                <button class="btn btn-sm ${ilan.durum === "basvuruldu" ? "btn-success" : ""}" onclick="changeStatus(${ilan.id}, 'basvuruldu')">✓</button>
-                <button class="btn btn-sm btn-danger" onclick="changeStatus(${ilan.id}, 'gizli')">✕</button>
-              ` : `
-                <button class="btn btn-sm" onclick="changeStatus(${ilan.id}, 'yeni')">Geri Al</button>
-              `}
-            </div>
-          </article>
-        `;
-      }).join("");
+      gosterimSayisiniGuncelle();
+      if (kalan > 0) dahaFazlaGozlemciBagla();
     }
 
     async function markReadOnly(id) {
       const ilan = hamIlanlar.find((x) => x.id === id);
       if (ilan && !ilan.okundu) {
         ilan.okundu = true;
+        const cardEl = document.querySelector(`.card[data-id="${id}"]`);
+        if (cardEl) {
+          cardEl.classList.remove("unread");
+          const newBadge = cardEl.querySelector(".b-new");
+          if (newBadge) newBadge.remove();
+        }
         renderCloudBar();
         sbFetch(`ilanlar?id=eq.${id}`, {
           method: "PATCH",
@@ -809,10 +953,27 @@
     }
 
     window.toggleCard = (id) => {
-      if (acikKartlar.has(id)) acikKartlar.delete(id);
-      else acikKartlar.add(id);
+      const ilan = hamIlanlar.find((x) => x.id === id);
+      const cardEl = document.querySelector(`.card[data-id="${id}"]`);
+      const aciliyor = !acikKartlar.has(id);
+      if (aciliyor) acikKartlar.add(id);
+      else acikKartlar.delete(id);
+
       markReadOnly(id);
-      renderAll();
+
+      if (cardEl && ilan) {
+        cardEl.classList.toggle("open", aciliyor);
+        const chev = cardEl.querySelector(".chevron");
+        if (chev) chev.textContent = aciliyor ? "▾" : "▸";
+        if (aciliyor) {
+          kartDetayGuncelle(id);
+          if (!ilan._aciklamaYuklendi) {
+            aciklamaYukle(id);
+          }
+        }
+      } else {
+        renderAll();
+      }
     };
 
     window.markReadOnly = markReadOnly;
@@ -945,10 +1106,10 @@
     $("periodSelect").value = filters.donem;
     $("sourceSelect").value = filters.kaynak;
 
-    $("citySelect").addEventListener("change", (e) => { filters.sehir = e.target.value; saveFilters(); renderAll(); });
-    $("periodSelect").addEventListener("change", (e) => { filters.donem = e.target.value; saveFilters(); renderAll(); });
-    $("sourceSelect").addEventListener("change", (e) => { filters.kaynak = e.target.value; saveFilters(); renderAll(); });
-    $("searchInput").addEventListener("input", () => renderAll());
+    $("citySelect").addEventListener("change", (e) => { filters.sehir = e.target.value; gosterilenAdet = SAYFA_BOYUTU; saveFilters(); renderAll(); });
+    $("periodSelect").addEventListener("change", (e) => { filters.donem = e.target.value; gosterilenAdet = SAYFA_BOYUTU; saveFilters(); renderAll(); });
+    $("sourceSelect").addEventListener("change", (e) => { filters.kaynak = e.target.value; gosterilenAdet = SAYFA_BOYUTU; saveFilters(); renderAll(); });
+    $("searchInput").addEventListener("input", () => { gosterilenAdet = SAYFA_BOYUTU; renderAll(); });
 
     $("tabsBar").addEventListener("click", (e) => {
       const btn = e.target.closest(".tab");
@@ -956,6 +1117,7 @@
       document.querySelectorAll(".tab").forEach((b) => b.classList.remove("active"));
       btn.classList.add("active");
       filters.sekme = btn.dataset.tab;
+      gosterilenAdet = SAYFA_BOYUTU;
       saveFilters();
       renderAll();
     });

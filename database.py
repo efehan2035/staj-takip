@@ -841,11 +841,42 @@ def veritabanini_temizle():
         conn.commit()
 
 
-def tum_ham_ilanlari_getir():
+LISTE_SUTUNLARI = (
+    "id,link,kaynak,baslik,sirket,konum,tarih,durum,"
+    "eklenme_tarihi,staj_tipi,not_metni,basvuru_tarihi,okundu"
+)
+
+
+def ilan_aciklama_getir(ilan_id):
+    """Tek bir ilanın açıklamasını talep üzerine (lazy load) veritabanından çeker."""
     if bulut_aktif_mi():
         resp = requests.get(
             _supabase_tablo_url("ilanlar"),
-            params={"select": "*", "order": "id.desc", "limit": 1500},
+            params={"id": f"eq.{ilan_id}", "select": "aciklama", "limit": 1},
+            headers=_supabase_headers(),
+            timeout=12,
+        )
+        resp.raise_for_status()
+        satirlar = resp.json()
+        ham = (satirlar[0].get("aciklama") or "") if satirlar else ""
+    else:
+        with closing(_baglan()) as conn:
+            row = conn.execute(
+                "SELECT aciklama FROM ilanlar WHERE id = ?", (ilan_id,)
+            ).fetchone()
+            ham = (row["aciklama"] or "") if row else ""
+
+    kirli = html_kirli_mi(ham)
+    temiz = html_temizle(ham) if kirli else ham
+    return temiz, kirli
+
+
+def tum_ham_ilanlari_getir(aciklama_dahil=False):
+    secim = "*" if aciklama_dahil else LISTE_SUTUNLARI
+    if bulut_aktif_mi():
+        resp = requests.get(
+            _supabase_tablo_url("ilanlar"),
+            params={"select": secim, "order": "id.desc", "limit": 1500},
             headers=_supabase_headers(),
             timeout=15,
         )
@@ -855,20 +886,28 @@ def tum_ham_ilanlari_getir():
         with closing(_baglan()) as conn:
             satirlar = [
                 dict(r)
-                for r in conn.execute("SELECT * FROM ilanlar ORDER BY id DESC").fetchall()
+                for r in conn.execute(
+                    f"SELECT {secim} FROM ilanlar ORDER BY id DESC"
+                ).fetchall()
             ]
 
     for ilan in satirlar:
         ilan["okundu"] = bool(ilan.get("okundu", True))
-        ham_aciklama = ilan.get("aciklama") or ""
-        ilan["_html_kirli"] = html_kirli_mi(ham_aciklama)
-        ilan["aciklama"] = html_temizle(ham_aciklama) if ilan["_html_kirli"] else ham_aciklama
-        if ilan["aciklama"]:
-            ilan["konum"] = sehirleri_birlestir(
-                ilan.get("konum", "Türkiye / Genel"), ilan["baslik"], ilan["aciklama"]
-            )
+        if aciklama_dahil:
+            ham_aciklama = ilan.get("aciklama") or ""
+            ilan["_html_kirli"] = html_kirli_mi(ham_aciklama)
+            ilan["aciklama"] = html_temizle(ham_aciklama) if ilan["_html_kirli"] else ham_aciklama
+            ilan["_aciklama_yuklendi"] = True
+            if ilan["aciklama"]:
+                ilan["konum"] = sehirleri_birlestir(
+                    ilan.get("konum", "Türkiye / Genel"), ilan["baslik"], ilan["aciklama"]
+                )
+        else:
+            ilan["aciklama"] = ""
+            ilan["_html_kirli"] = False
+            ilan["_aciklama_yuklendi"] = False
         ilan["staj_tipi"] = ilan.get("staj_tipi") or staj_tipi_tespit(
-            ilan["baslik"], ilan.get("sirket", ""), ilan["aciklama"]
+            ilan["baslik"], ilan.get("sirket", ""), ilan.get("aciklama", "")
         )
     return satirlar
 

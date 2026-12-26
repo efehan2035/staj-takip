@@ -15,6 +15,7 @@ from database import (
     veritabani_hazirla,
     mevcut_linkleri_getir,
     tum_ham_ilanlari_getir,
+    ilan_aciklama_getir,
     ilanlari_filtrele,
     ilanlari_kaydet,
     ilan_durum_guncelle,
@@ -82,6 +83,7 @@ KART_KENAR_YENI = "#f59e0b"
 
 OTO_TARAMA_ARALIGI_MS = 2 * 60 * 60 * 1000  # 2 saat
 BULUT_YENILEME_ARALIGI_MS = 10 * 60 * 1000  # 10 dakika
+SAYFA_BOYUTU = 40
 
 
 def hata_logla(mesaj):
@@ -312,6 +314,9 @@ class StajTakipApp(ctk.CTk):
         self.ayarlar = ayarlari_yukle()
 
         self.ham_ilanlar = []
+        self.filtreli_ilanlar = []
+        self.gosterilen_adet = 0
+        self.daha_fazla_btn = None
         self.sistem_durumu = None
         self.tarama_aktif = False
         self.yenileme_aktif = False
@@ -377,7 +382,7 @@ class StajTakipApp(ctk.CTk):
 
         self.yerel_filtre = ctk.CTkEntry(
             ana_bar,
-            placeholder_text="İlanlarda anlık ara (şirket, pozisyon, açıklama, not)...",
+            placeholder_text="İlanlarda anlık ara (şirket, pozisyon, konum, not)...",
             height=36,
         )
         self.yerel_filtre.pack(side="left", padx=(12, 8), pady=10, fill="x", expand=True)
@@ -611,6 +616,18 @@ class StajTakipApp(ctk.CTk):
         self.yenileme_aktif = False
         self.yenile_btn.configure(state="normal", text="↻ Yenile")
 
+        eski_aciklamalar = {
+            i["id"]: i.get("aciklama", "")
+            for i in self.ham_ilanlar
+            if i.get("_aciklama_yuklendi")
+            and i.get("aciklama")
+            and not i["aciklama"].startswith("Açıklama metni kaynaktan otomatik okunamadı")
+        }
+        for ilan in yeni_liste:
+            if ilan["id"] in eski_aciklamalar:
+                ilan["aciklama"] = eski_aciklamalar[ilan["id"]]
+                ilan["_aciklama_yuklendi"] = True
+
         eski_id_sayisi = len(self.ham_ilanlar)
         self.ham_ilanlar = yeni_liste
         self.sistem_durumu = durum
@@ -737,7 +754,7 @@ class StajTakipApp(ctk.CTk):
 
         self.buluttan_yenile(sessiz=False, ozel_mesaj=mesaj)
 
-    def listeyi_ciz(self, ozel_mesaj=None):
+    def listeyi_ciz(self, ozel_mesaj=None, koru_adet=False):
         sehir = self.sehir_secim.get()
         donem_modu = self.donem_secim.get()
         sekme = self.sekme_secim.get()
@@ -754,8 +771,19 @@ class StajTakipApp(ctk.CTk):
             izinli_tipler=izinli_tipler,
         )
 
+        hedef_adet = max(SAYFA_BOYUTU, self.gosterilen_adet) if koru_adet else SAYFA_BOYUTU
+        self.filtreli_ilanlar = ilanlar
+        self.gosterilen_adet = 0
+        self.daha_fazla_btn = None
+
         for widget in self.liste_alani.winfo_children():
             widget.destroy()
+
+        if not koru_adet:
+            try:
+                self.liste_alani._parent_canvas.yview_moveto(0)
+            except Exception:
+                pass
 
         self._bulut_rozetini_guncelle()
 
@@ -780,8 +808,31 @@ class StajTakipApp(ctk.CTk):
             ).pack(pady=40)
             return
 
-        for ilan in ilanlar:
+        self._sonraki_sayfayi_yukle(adet=hedef_adet)
+
+    def _sonraki_sayfayi_yukle(self, adet=SAYFA_BOYUTU):
+        if self.daha_fazla_btn is not None and self.daha_fazla_btn.winfo_exists():
+            self.daha_fazla_btn.destroy()
+        self.daha_fazla_btn = None
+
+        baslangic = self.gosterilen_adet
+        bitis = min(baslangic + adet, len(self.filtreli_ilanlar))
+        for ilan in self.filtreli_ilanlar[baslangic:bitis]:
             self._ilan_karti_olustur(ilan)
+        self.gosterilen_adet = bitis
+
+        kalan = len(self.filtreli_ilanlar) - self.gosterilen_adet
+        if kalan > 0:
+            sonraki = min(SAYFA_BOYUTU, kalan)
+            self.daha_fazla_btn = ctk.CTkButton(
+                self.liste_alani,
+                text=f"Daha Fazla Göster (+{sonraki} / kalan {kalan} ilan)",
+                height=38,
+                fg_color="#1e293b",
+                hover_color="#334155",
+                command=lambda: self._sonraki_sayfayi_yukle(SAYFA_BOYUTU),
+            )
+            self.daha_fazla_btn.pack(fill="x", padx=6, pady=(10, 14))
 
     def _durum_degistir(self, ilan_id, hedef_durum, mevcut_durum):
         yeni = "yeni" if mevcut_durum == hedef_durum else hedef_durum
@@ -792,7 +843,7 @@ class StajTakipApp(ctk.CTk):
                 item["basvuru_tarihi"] = bugun
                 item["okundu"] = True
                 break
-        self.listeyi_ciz()
+        self.listeyi_ciz(koru_adet=True)
         threading.Thread(
             target=ilan_durum_guncelle, args=(ilan_id, yeni), daemon=True
         ).start()
@@ -805,7 +856,7 @@ class StajTakipApp(ctk.CTk):
             if item["id"] == ilan_id:
                 item["not_metni"] = not_metni.strip()
                 break
-        self.listeyi_ciz()
+        self.listeyi_ciz(koru_adet=True)
         threading.Thread(
             target=ilan_not_guncelle, args=(ilan_id, not_metni), daemon=True
         ).start()
@@ -1005,7 +1056,7 @@ class StajTakipApp(ctk.CTk):
         )
         detay_metin_etiket.pack(anchor="w", padx=14, pady=(0, 14))
 
-        durum_sozluk = {"acik": False, "cekiliyor": False}
+        durum_sozluk = {"acik": False, "cekiliyor": False, "yukleniyor": False}
 
         def okundu_yap():
             if not ilan.get("okundu", True):
@@ -1018,12 +1069,37 @@ class StajTakipApp(ctk.CTk):
                     target=ilan_okundu_isaretle, args=(ilan["id"], True), daemon=True
                 ).start()
 
+        def arayuz_detay_guncelle():
+            if not kart.winfo_exists():
+                return
+            detay_icerigini_yaz()
+            y_tip_ad, y_tip_renk = TIP_ETIKETLERI.get(
+                ilan.get("staj_tipi"), ("Dönem Belirsiz", "#52525b")
+            )
+            tip_rozet.configure(text=y_tip_ad, fg_color=y_tip_renk)
+            parcalar = [ilan["sirket"], ilan["konum"]]
+            if ilan.get("tarih"):
+                parcalar.append(ilan["tarih"])
+            alt_bilgi_etiket.configure(text="  •  ".join(parcalar))
+
         def detay_icerigini_yaz():
+            eklenme = ilan.get("eklenme_tarihi") or "-"
+            tip_ad = TIP_ETIKETLERI.get(ilan.get("staj_tipi"), ("Dönem Belirsiz", ""))[0]
+
+            if not ilan.get("_aciklama_yuklendi") and durum_sozluk["yukleniyor"]:
+                bilgi_sehir.configure(text=f"📍 Şehirler:  {ilan['konum']}")
+                bilgi_tarih.configure(text="📅 Tarih / Süre:  Yükleniyor...")
+                bilgi_meta.configure(
+                    text=f"🗓️ Dönem: {tip_ad}   •   Sisteme Eklenme: {eklenme}"
+                )
+                detay_metin_etiket.configure(
+                    text="İlan açıklaması veritabanından yükleniyor..."
+                )
+                return
+
             aciklama = html_temizle(ilan.get("aciklama") or "")
             ilan["aciklama"] = aciklama
 
-            eklenme = ilan.get("eklenme_tarihi") or "-"
-            tip_ad = TIP_ETIKETLERI.get(ilan.get("staj_tipi"), ("Dönem Belirsiz", ""))[0]
             tarih_araligi = tarih_ve_sure_cikar(aciklama, ilan["baslik"])
             son_basvuru = son_basvuru_cikar(aciklama, ilan.get("tarih", ""))
 
@@ -1042,15 +1118,20 @@ class StajTakipApp(ctk.CTk):
                 else:
                     gosterilecek = aciklama
                 detay_metin_etiket.configure(text=gosterilecek)
-            else:
+            elif durum_sozluk["cekiliyor"]:
                 detay_metin_etiket.configure(
                     text="İlan açıklaması kaynaktan çekiliyor, lütfen 2-3 saniye bekle..."
+                )
+            else:
+                detay_metin_etiket.configure(
+                    text="İlan açıklaması bulunamadı; detaylar için 'İlana Git' butonunu kullanabilirsin."
                 )
 
         def canli_detay_cek():
             if durum_sozluk["cekiliyor"]:
                 return
             durum_sozluk["cekiliyor"] = True
+            detay_icerigini_yaz()
 
             def is_parcacigi():
                 try:
@@ -1065,6 +1146,7 @@ class StajTakipApp(ctk.CTk):
                         ilan["aciklama"] = aciklama
                         ilan["konum"] = yeni_konum
                         ilan["staj_tipi"] = yeni_tip
+                        ilan["_aciklama_yuklendi"] = True
                         ilan_detay_guncelle(
                             ilan["id"], aciklama, konum=yeni_konum, staj_tipi=yeni_tip
                         )
@@ -1073,6 +1155,7 @@ class StajTakipApp(ctk.CTk):
                             "Açıklama metni kaynaktan otomatik okunamadı; "
                             "detayları görmek için 'İlana Git' butonunu kullanabilirsin."
                         )
+                        ilan["_aciklama_yuklendi"] = True
                         ilan_detay_guncelle(ilan["id"], ilan["aciklama"])
                 except Exception as e:
                     hata_logla(f"Canlı detay hatası: {e}")
@@ -1080,21 +1163,59 @@ class StajTakipApp(ctk.CTk):
                 finally:
                     durum_sozluk["cekiliyor"] = False
 
-                def arayuz_guncelle():
+                if not self.kapaniyor:
+                    self.after(0, arayuz_detay_guncelle)
+
+            threading.Thread(target=is_parcacigi, daemon=True).start()
+
+        def veritabanindan_aciklama_yukle():
+            if durum_sozluk["yukleniyor"] or durum_sozluk["cekiliyor"]:
+                return
+            durum_sozluk["yukleniyor"] = True
+            detay_icerigini_yaz()
+
+            def is_parcacigi():
+                canli_gerekli = False
+                hata_mesaji = None
+                try:
+                    temiz, kirli = ilan_aciklama_getir(ilan["id"])
+                    if temiz:
+                        ilan["_aciklama_yuklendi"] = True
+                        yeni_konum = sehirleri_birlestir(
+                            ilan.get("konum", ""), ilan["baslik"], temiz
+                        )
+                        yeni_tip = staj_tipi_tespit(
+                            ilan["baslik"], ilan.get("sirket", ""), temiz
+                        )
+                        ilan["aciklama"] = temiz
+                        ilan["konum"] = yeni_konum
+                        ilan["staj_tipi"] = yeni_tip
+                        if kirli:
+                            ilan_detay_guncelle(
+                                ilan["id"], temiz, konum=yeni_konum, staj_tipi=yeni_tip
+                            )
+                    else:
+                        canli_gerekli = True
+                except Exception as e:
+                    hata_logla(f"Açıklama lazy-load hatası (id={ilan['id']}): {e}")
+                    ilan["_aciklama_yuklendi"] = False
+                    hata_mesaji = "Açıklama yüklenirken bağlantı hatası oluştu; kartı kapatıp tekrar açabilirsin."
+                finally:
+                    durum_sozluk["yukleniyor"] = False
+
+                def tamamlandi():
                     if not kart.winfo_exists():
                         return
-                    detay_icerigini_yaz()
-                    y_tip_ad, y_tip_renk = TIP_ETIKETLERI.get(
-                        ilan.get("staj_tipi"), ("Dönem Belirsiz", "#52525b")
-                    )
-                    tip_rozet.configure(text=y_tip_ad, fg_color=y_tip_renk)
-                    parcalar = [ilan["sirket"], ilan["konum"]]
-                    if ilan.get("tarih"):
-                        parcalar.append(ilan["tarih"])
-                    alt_bilgi_etiket.configure(text="  •  ".join(parcalar))
+                    if hata_mesaji:
+                        detay_metin_etiket.configure(text=hata_mesaji)
+                        return
+                    if canli_gerekli:
+                        canli_detay_cek()
+                    else:
+                        arayuz_detay_guncelle()
 
                 if not self.kapaniyor:
-                    self.after(0, arayuz_guncelle)
+                    self.after(0, tamamlandi)
 
             threading.Thread(target=is_parcacigi, daemon=True).start()
 
@@ -1105,22 +1226,24 @@ class StajTakipApp(ctk.CTk):
                 ok_etiket.configure(text="▸")
                 durum_sozluk["acik"] = False
             else:
-                detay_icerigini_yaz()
                 detay_kutu.pack(fill="x", padx=14, pady=(0, 12))
                 ok_etiket.configure(text="▾")
                 durum_sozluk["acik"] = True
 
-                # Eski kayıtta HTML etiketi kaldıysa temiz halini buluta da sessizce yaz
-                if ilan.get("_html_kirli"):
-                    ilan["_html_kirli"] = False
-                    threading.Thread(
-                        target=ilan_detay_guncelle,
-                        args=(ilan["id"], ilan["aciklama"]),
-                        kwargs={"konum": ilan["konum"], "staj_tipi": ilan["staj_tipi"]},
-                        daemon=True,
-                    ).start()
-                elif not (ilan.get("aciklama") or "").strip():
-                    canli_detay_cek()
+                if not ilan.get("_aciklama_yuklendi"):
+                    veritabanindan_aciklama_yukle()
+                else:
+                    detay_icerigini_yaz()
+                    if ilan.get("_html_kirli"):
+                        ilan["_html_kirli"] = False
+                        threading.Thread(
+                            target=ilan_detay_guncelle,
+                            args=(ilan["id"], ilan["aciklama"]),
+                            kwargs={"konum": ilan["konum"], "staj_tipi": ilan["staj_tipi"]},
+                            daemon=True,
+                        ).start()
+                    elif not (ilan.get("aciklama") or "").strip():
+                        canli_detay_cek()
 
         def tiklama_bagla_ozyinelemeli(widget):
             widget.bind("<Button-1>", kart_tiklandi)
