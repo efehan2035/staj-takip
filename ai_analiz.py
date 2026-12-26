@@ -10,8 +10,12 @@ from database import (
     sehirleri_birlestir,
 )
 
-VARSAYILAN_MODEL = "gemini-2.5-flash"
-YEDEK_MODELLER = ("gemini-2.5-flash", "gemini-2.5-flash-lite")
+VARSAYILAN_MODEL = "gemini-flash-lite-latest"
+YEDEK_MODELLER = (
+    "gemini-flash-lite-latest",
+    "gemini-flash-latest",
+    "gemini-3.1-flash-lite",
+)
 GECERLI_STAJ_TIPLERI = {"yaz", "kisa_donem", "uzun_donem", "belirsiz"}
 TARIH_ISO_REGEX = re.compile(r"^20\d{2}-\d{2}-\d{2}$")
 
